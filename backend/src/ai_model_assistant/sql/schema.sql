@@ -1,0 +1,83 @@
+/* AI Model Assistant 数据库表结构（MySQL 8.0+，utf8mb4）
+ * 所有时间字段均保存为 UTC 时间。
+ */
+
+CREATE TABLE IF NOT EXISTS users (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT COMMENT '用户ID',
+    username VARCHAR(32) NOT NULL COMMENT '用户名（唯一，不区分大小写）',
+    password_hash VARCHAR(255) NOT NULL COMMENT '密码哈希（PBKDF2-HMAC-SHA256）',
+    is_admin TINYINT(1) NOT NULL DEFAULT 0 COMMENT '是否管理员：1是 0否（首个注册用户自动成为管理员）',
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间（UTC）',
+    PRIMARY KEY (id),
+    UNIQUE KEY uk_users_username (username)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='用户表';
+
+CREATE TABLE IF NOT EXISTS sessions (
+    token_hash CHAR(64) NOT NULL COMMENT '登录会话令牌的 SHA-256 哈希',
+    user_id BIGINT UNSIGNED NOT NULL COMMENT '所属用户ID',
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间（UTC）',
+    expires_at DATETIME NOT NULL COMMENT '过期时间（UTC）',
+    PRIMARY KEY (token_hash),
+    KEY idx_sessions_user_id (user_id),
+    KEY idx_sessions_expires_at (expires_at),
+    CONSTRAINT fk_sessions_user FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='用户登录会话表';
+
+CREATE TABLE IF NOT EXISTS api_keys (
+    id VARCHAR(32) NOT NULL COMMENT 'API Key ID（key_ 前缀加 16 位十六进制随机串）',
+    user_id BIGINT UNSIGNED NOT NULL COMMENT '所属用户ID',
+    name VARCHAR(50) NOT NULL COMMENT 'API Key 名称',
+    key_hash CHAR(64) NOT NULL COMMENT 'API Key 明文的 SHA-256 哈希',
+    key_prefix VARCHAR(20) NOT NULL COMMENT 'API Key 前缀（用于脱敏展示）',
+    key_last4 CHAR(4) NOT NULL COMMENT 'API Key 末四位（用于脱敏展示）',
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间（UTC）',
+    last_used_at DATETIME NULL DEFAULT NULL COMMENT '上次使用时间（UTC）',
+    revoked TINYINT(1) NOT NULL DEFAULT 0 COMMENT '是否已吊销：1是 0否',
+    revoked_at DATETIME NULL DEFAULT NULL COMMENT '吊销时间（UTC）',
+    PRIMARY KEY (id),
+    UNIQUE KEY uk_api_keys_key_hash (key_hash),
+    KEY idx_api_keys_user_id (user_id),
+    KEY idx_api_keys_revoked (revoked),
+    CONSTRAINT fk_api_keys_user FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='项目 API Key 表';
+
+CREATE TABLE IF NOT EXISTS usage_logs (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT COMMENT '用量记录ID',
+    user_id BIGINT UNSIGNED NOT NULL COMMENT '调用用户ID',
+    api_key_id VARCHAR(32) NOT NULL COMMENT '使用的项目 API Key ID',
+    provider VARCHAR(32) NOT NULL DEFAULT '' COMMENT '最终命中的模型厂商标识（zhipu/deepseek/siliconflow/dashscope/groq/openrouter/gemini）',
+    provider_name VARCHAR(64) NOT NULL DEFAULT '' COMMENT '最终命中的模型厂商名称',
+    model VARCHAR(128) NOT NULL DEFAULT '' COMMENT '最终命中的模型名称',
+    status VARCHAR(16) NOT NULL COMMENT '调用结果：success成功 failed失败',
+    duration_ms INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '本次请求总耗时（毫秒）',
+    failover_count INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '自动切换模型的次数',
+    attempts_json TEXT NULL COMMENT '各模型尝试明细（JSON 数组）',
+    prompt_tokens INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '输入 Token 数',
+    completion_tokens INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '输出 Token 数',
+    total_tokens INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '总 Token 数',
+    error VARCHAR(500) NOT NULL DEFAULT '' COMMENT '失败原因（成功时为空）',
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '调用时间（UTC）',
+    PRIMARY KEY (id),
+    KEY idx_usage_user_time (user_id, created_at),
+    KEY idx_usage_key_time (api_key_id, created_at),
+    KEY idx_usage_provider_model (provider, model),
+    CONSTRAINT fk_usage_user FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE,
+    CONSTRAINT fk_usage_api_key FOREIGN KEY (api_key_id) REFERENCES api_keys (id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='API 调用用量日志表';
+
+CREATE TABLE IF NOT EXISTS provider_configs (
+    provider VARCHAR(32) NOT NULL COMMENT '模型厂商标识（zhipu/deepseek/siliconflow/dashscope/groq/openrouter/gemini）',
+    api_key_cipher TEXT NULL COMMENT '厂商 API Key 密文（Fernet 对称加密，NULL 表示未配置）',
+    api_key_last4 VARCHAR(8) NOT NULL DEFAULT '' COMMENT '厂商 API Key 末四位（用于后台脱敏展示）',
+    base_url VARCHAR(255) NOT NULL DEFAULT '' COMMENT '自定义接口地址（为空时使用该厂商默认地址）',
+    models VARCHAR(1000) NOT NULL DEFAULT '' COMMENT '模型配置（逗号分隔，支持 模型名@免费截止时间；为空时使用默认模型）',
+    free_until VARCHAR(64) NOT NULL DEFAULT '' COMMENT '厂商级免费截止时间（ISO 8601，为空表示不限）',
+    enabled TINYINT(1) NOT NULL DEFAULT 1 COMMENT '是否启用该厂商：1启用 0停用',
+    priority INT NOT NULL DEFAULT 100 COMMENT '路由优先级（数字越小越靠前）',
+    updated_by BIGINT UNSIGNED NULL DEFAULT NULL COMMENT '最后修改人用户ID',
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间（UTC）',
+    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '最后修改时间（UTC）',
+    PRIMARY KEY (provider),
+    KEY idx_provider_configs_priority (priority),
+    CONSTRAINT fk_provider_configs_user FOREIGN KEY (updated_by) REFERENCES users (id) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='模型厂商配置表（管理员在后台配置各厂商免费模型 API Key 等信息）';

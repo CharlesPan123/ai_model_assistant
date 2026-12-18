@@ -1,0 +1,265 @@
+"""模型厂商配置（MySQL）：管理员在后台页面配置各厂商 API Key、模型、免费截止时间与优先级。
+
+厂商 API Key 使用 Fernet 加密后存入 `provider_configs.api_key_cipher`，后台接口只返回脱敏信息，
+完整密钥永远不会再下发给前端。
+"""
+
+from __future__ import annotations
+
+import time
+
+import pymysql
+
+from .db import db_to_epoch, epoch_to_db
+from .providers.registry import (
+    PROVIDER_DEFS,
+    ModelCandidate,
+    build_candidates_from_configs,
+    get_provider_def,
+    parse_free_until,
+    parse_model_specs,
+)
+from .security import decrypt_secret, encrypt_secret
+
+MAX_API_KEY_LENGTH = 512
+MAX_BASE_URL_LENGTH = 255
+MAX_MODELS_LENGTH = 1000
+MAX_FREE_UNTIL_LENGTH = 64
+
+
+class ProviderConfigError(Exception):
+    def __init__(self, message: str, status: int = 400) -> None:
+        super().__init__(message)
+        self.message = message
+        self.status = status
+
+
+def _mask(last4: str) -> str:
+    return f"••••{last4}" if last4 else ""
+
+
+def _fetch_rows(conn: pymysql.connections.Connection) -> dict[str, dict]:
+    with conn.cursor() as cursor:
+        cursor.execute(
+            """
+            SELECT pc.*, u.username AS updated_by_username
+            FROM provider_configs pc
+            LEFT JOIN users u ON u.id = pc.updated_by
+            """
+        )
+        rows = cursor.fetchall()
+    return {row["provider"]: row for row in rows}
+
+
+def _item_from_row(definition, row: dict | None) -> dict:
+    row = row or {}
+    has_key = bool(row.get("api_key_cipher"))
+    if row:
+        priority = int(row.get("priority", definition.default_priority))
+        enabled = bool(row.get("enabled", 1))
+    else:
+        priority = definition.default_priority
+        enabled = True
+    return {
+        "id": definition.id,
+        "name": definition.name,
+        "default_base_url": definition.default_base_url,
+        "default_models": list(definition.default_models),
+        "default_priority": definition.default_priority,
+        "has_key": has_key,
+        "api_key_masked": _mask(row.get("api_key_last4") or "") if has_key else "",
+        "base_url": row.get("base_url") or "",
+        "models": row.get("models") or "",
+        "free_until": row.get("free_until") or "",
+        "enabled": enabled,
+        "priority": priority,
+        "updated_at": db_to_epoch(row.get("updated_at")),
+        "updated_by": row.get("updated_by") or None,
+        "updated_by_username": row.get("updated_by_username") or "",
+    }
+
+
+def list_admin_configs(conn: pymysql.connections.Connection) -> list[dict]:
+    """返回所有内置厂商的配置（含未配置的），API Key 仅返回脱敏信息。"""
+    rows = _fetch_rows(conn)
+    return [_item_from_row(definition, rows.get(definition.id)) for definition in PROVIDER_DEFS]
+
+
+def get_admin_config(conn: pymysql.connections.Connection, provider_id: str) -> dict:
+    definition = get_provider_def(provider_id)
+    if definition is None:
+        raise ProviderConfigError("未知的模型厂商", status=404)
+    rows = _fetch_rows(conn)
+    return _item_from_row(definition, rows.get(definition.id))
+
+
+def _parse_bool(value: object, field_label: str) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in {"1", "true", "yes", "on"}:
+            return True
+        if lowered in {"0", "false", "no", "off"}:
+            return False
+    raise ProviderConfigError(f"{field_label}必须是布尔值")
+
+
+def upsert_config(
+    conn: pymysql.connections.Connection, provider_id: str, actor: dict, payload: dict
+) -> dict:
+    """新增或更新厂商配置；api_key 留空表示保持原密钥不变，clear_api_key=true 表示清除密钥。"""
+    definition = get_provider_def(provider_id)
+    if definition is None:
+        raise ProviderConfigError("未知的模型厂商", status=404)
+    if not isinstance(payload, dict):
+        raise ProviderConfigError("请求体必须是 JSON 对象")
+
+    provider = definition.id
+    current = _fetch_rows(conn).get(provider, {})
+
+    cipher = current.get("api_key_cipher") or None
+    last4 = current.get("api_key_last4") or ""
+    if payload.get("clear_api_key") is True:
+        cipher, last4 = None, ""
+    else:
+        raw_key = payload.get("api_key")
+        if raw_key is not None:
+            if not isinstance(raw_key, str):
+                raise ProviderConfigError("API Key 必须是字符串")
+            raw_key = raw_key.strip()
+            if raw_key:
+                if len(raw_key) > MAX_API_KEY_LENGTH:
+                    raise ProviderConfigError(f"API Key 长度不能超过 {MAX_API_KEY_LENGTH} 个字符")
+                try:
+                    cipher = encrypt_secret(raw_key)
+                except Exception as exc:  # noqa: BLE001
+                    raise ProviderConfigError("API Key 加密失败，请检查后端密钥文件权限", status=500) from exc
+                last4 = raw_key[-4:]
+
+    base_url = payload.get("base_url", current.get("base_url", ""))
+    if base_url is None:
+        base_url = ""
+    if not isinstance(base_url, str):
+        raise ProviderConfigError("接口地址必须是字符串")
+    base_url = base_url.strip().rstrip("/")
+    if len(base_url) > MAX_BASE_URL_LENGTH:
+        raise ProviderConfigError(f"接口地址不能超过 {MAX_BASE_URL_LENGTH} 个字符")
+    if base_url and not base_url.lower().startswith(("http://", "https://")):
+        raise ProviderConfigError("接口地址需以 http:// 或 https:// 开头")
+
+    free_until = payload.get("free_until", current.get("free_until", ""))
+    if free_until is None:
+        free_until = ""
+    if not isinstance(free_until, str):
+        raise ProviderConfigError("免费截止时间必须是字符串")
+    free_until = free_until.strip()
+    if len(free_until) > MAX_FREE_UNTIL_LENGTH:
+        raise ProviderConfigError(f"免费截止时间不能超过 {MAX_FREE_UNTIL_LENGTH} 个字符")
+    try:
+        provider_free_until = parse_free_until(free_until)
+    except ValueError as exc:
+        raise ProviderConfigError(str(exc)) from exc
+
+    models = payload.get("models", current.get("models", ""))
+    if models is None:
+        models = ""
+    if not isinstance(models, str):
+        raise ProviderConfigError("模型列表必须是字符串")
+    models = models.strip()
+    if len(models) > MAX_MODELS_LENGTH:
+        raise ProviderConfigError(f"模型列表不能超过 {MAX_MODELS_LENGTH} 个字符")
+    try:
+        specs = parse_model_specs(models or None, definition.default_models, provider_free_until)
+    except ValueError as exc:
+        raise ProviderConfigError(str(exc)) from exc
+    if not specs:
+        raise ProviderConfigError("至少需要配置一个模型")
+
+    if "enabled" in payload:
+        enabled = _parse_bool(payload.get("enabled"), "启用状态")
+    else:
+        enabled = bool(current.get("enabled", 1)) if current else True
+
+    if "priority" in payload and payload.get("priority") not in (None, ""):
+        priority_raw = payload.get("priority")
+        if isinstance(priority_raw, bool):
+            raise ProviderConfigError("优先级必须是 0-9999 的整数")
+        try:
+            priority = int(str(priority_raw).strip())
+        except (TypeError, ValueError) as exc:
+            raise ProviderConfigError("优先级必须是 0-9999 的整数") from exc
+        if not 0 <= priority <= 9999:
+            raise ProviderConfigError("优先级必须是 0-9999 的整数")
+    else:
+        priority = int(current.get("priority", definition.default_priority)) if current else definition.default_priority
+
+    now = epoch_to_db(time.time())
+    with conn.cursor() as cursor:
+        cursor.execute(
+            """
+            INSERT INTO provider_configs (
+                provider, api_key_cipher, api_key_last4, base_url, models, free_until,
+                enabled, priority, updated_by, created_at, updated_at
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            ON DUPLICATE KEY UPDATE
+                api_key_cipher = VALUES(api_key_cipher),
+                api_key_last4 = VALUES(api_key_last4),
+                base_url = VALUES(base_url),
+                models = VALUES(models),
+                free_until = VALUES(free_until),
+                enabled = VALUES(enabled),
+                priority = VALUES(priority),
+                updated_by = VALUES(updated_by),
+                updated_at = VALUES(updated_at)
+            """,
+            (
+                provider,
+                cipher,
+                last4 if last4 else "",
+                base_url,
+                models,
+                free_until,
+                1 if enabled else 0,
+                priority,
+                actor["id"],
+                now if not current else (current.get("created_at") or now),
+                now,
+            ),
+        )
+    conn.commit()
+    return get_admin_config(conn, provider)
+
+
+def delete_config(conn: pymysql.connections.Connection, provider_id: str) -> None:
+    definition = get_provider_def(provider_id)
+    if definition is None:
+        raise ProviderConfigError("未知的模型厂商", status=404)
+    with conn.cursor() as cursor:
+        cursor.execute("DELETE FROM provider_configs WHERE provider = %s", (definition.id,))
+    conn.commit()
+
+
+def load_candidates(conn: pymysql.connections.Connection) -> list[ModelCandidate]:
+    """读取数据库中的厂商配置并构造按优先级排序的模型候选列表（供路由器使用）。"""
+    rows = _fetch_rows(conn)
+    configs: dict[str, dict] = {}
+    for provider, row in rows.items():
+        api_key = ""
+        cipher = row.get("api_key_cipher")
+        if cipher:
+            try:
+                api_key = decrypt_secret(cipher)
+            except ValueError:
+                api_key = ""
+        configs[provider] = {
+            "api_key": api_key,
+            "base_url": row.get("base_url") or "",
+            "models": row.get("models") or "",
+            "free_until": row.get("free_until") or "",
+            "enabled": bool(row.get("enabled", 1)),
+            "priority": int(row.get("priority", 100)),
+        }
+    return build_candidates_from_configs(configs)

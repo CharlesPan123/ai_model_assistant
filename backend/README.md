@@ -1,0 +1,218 @@
+# AI Model Assistant · 后端
+
+Python 后端（MySQL + PyMySQL），提供：
+
+- 用户名 / 密码注册登录（PBKDF2 密码哈希 + HttpOnly 会话 Cookie）
+- 项目 API Key 管理（创建 / 列表 / 注销，明文仅创建时返回一次）
+- 厂商 API Key 配置（管理员在后台页面配置，密钥 Fernet 加密后保存到 MySQL，接口仅返回脱敏末四位）
+- 统一 OpenAI 兼容接口 `POST /v1/chat/completions`：按优先级顺序尝试已配置并启用的免费模型渠道，模型免费期已过或调用失败（限流 / 额度耗尽 / 密钥失效等）时自动切换到下一个，并携带完整上下文
+- 用量统计：按用户、按 API Key、按厂商 / 模型统计请求数、累计耗时、自动切换次数、Token 用量与最近调用记录（管理员可查看全部用户）
+- MySQL 存储：启动时自动建库建表（`ai_model_assistant`），所有表与字段均带中文注释
+
+## 目录结构
+
+```
+backend/
+├── .env.example                  # 配置示例（MySQL、服务参数；厂商 API Key 不写这里）
+├── pyproject.toml                # 依赖、命令入口、pytest 配置
+├── README.md
+├── data/secret.key               # 首次保存厂商 Key 时自动生成的加密密钥（已 gitignore）
+├── src/ai_model_assistant/
+│   ├── __init__.py
+│   ├── __main__.py               # python -m ai_model_assistant（CLI）
+│   ├── api_keys.py               # 项目 API Key 管理
+│   ├── assistant.py              # CLI 对话上下文
+│   ├── auth.py                   # 用户注册、登录、会话
+│   ├── cli.py                    # 命令行入口
+│   ├── config.py                 # 环境变量 / .env / MySQL 配置
+│   ├── db.py                     # MySQL 连接、建库建表（python -m ai_model_assistant.db）
+│   ├── model_router.py           # 免费模型自动切换路由器
+│   ├── provider_configs.py       # 厂商配置 CRUD、密钥加密与候选模型加载
+│   ├── security.py               # 密码哈希、令牌、Fernet 加解密
+│   ├── server.py                 # HTTP 服务（账号、Key、统计、渠道、厂商配置、/v1 接口）
+│   ├── usage.py                  # 调用日志与用量统计查询
+│   ├── prompts/system.txt
+│   ├── sql/schema.sql            # MySQL 表结构（含完整表注释与字段注释）
+│   └── providers/
+│       ├── __init__.py
+│       ├── base.py               # Provider 抽象与 ProviderError
+│       ├── openai_compat.py      # OpenAI 兼容调用与错误分类
+│       └── registry.py           # 7 个免费厂商定义、默认地址/模型与配置解析
+└── tests/                        # pytest 测试（使用独立的 ai_model_assistant_test 库）
+```
+
+## 快速开始
+
+要求 Python 3.10+，并可访问 MySQL 8.0+。
+
+```powershell
+cd D:\py_workspace\ai_model_assistant\backend
+
+# 1. 复制并填写 .env（只需 MySQL 连接与服务参数）
+copy .env.example .env
+
+# 2. 安装（依赖 PyMySQL、cryptography）
+pip install -e ".[dev]"
+
+# 3. 启动 HTTP API（默认 http://127.0.0.1:8000，首次启动自动建库建表）
+ai-assistant-server
+
+# 可选：单独初始化数据库
+python -m ai_model_assistant.db
+
+# 可选：命令行对话（走 AI_BASE_URL / AI_API_KEY / AI_MODEL，与管理后台无关）
+ai-assistant
+ai-assistant -p "你好"
+```
+
+不安装时（在 `backend` 目录下）：
+
+```powershell
+$env:PYTHONPATH = "src"
+python -m ai_model_assistant.server
+```
+
+服务默认会在 `frontend/dist` 存在时直接托管前端页面：生产环境先执行 `npm run build`，然后访问 `http://127.0.0.1:8000` 即可。
+
+## 数据库（MySQL）
+
+- 数据库名：`MYSQL_DATABASE`（默认 `ai_model_assistant`），字符集 `utf8mb4`，排序规则 `utf8mb4_unicode_ci`
+- 表结构文件：`src/ai_model_assistant/sql/schema.sql`，包含 5 张表：
+  - `users`：用户表
+  - `sessions`：用户登录会话表
+  - `api_keys`：项目 API Key 表
+  - `provider_configs`：模型厂商配置表（管理员在后台配置的厂商 API Key 密文、模型、免费截止时间、优先级等）
+  - `usage_logs`：API 调用用量日志表
+- 所有表与字段均有中文 `COMMENT`
+- 后端启动时 `db.init_db()` 会自动执行 `CREATE DATABASE IF NOT EXISTS` 与 `CREATE TABLE IF NOT EXISTS`（幂等），也可以运行 `python -m ai_model_assistant.db` 手动初始化
+- 所有时间字段均以 UTC 存储；API 返回时为 Unix 时间戳（秒）
+
+## 模型渠道配置（管理员在后台页面配置，不走 .env）
+
+厂商 API Key 等配置保存在 MySQL `provider_configs` 表中，由管理员登录后台后在「厂商 API Key 配置」页面填写：
+
+- 读取：`GET /api/provider-configs`（管理员），返回全部 7 家厂商的配置信息，API Key 只返回 `has_key` 与末四位脱敏值
+- 保存：`PUT /api/provider-configs/<厂商>`（管理员），可提交 `api_key`、`models`、`free_until`、`base_url`、`priority`、`enabled`、`clear_api_key`；`api_key` 留空表示保持原密钥，`clear_api_key: true` 表示清除
+- 清除：`DELETE /api/provider-configs/<厂商>`（管理员）
+- 保存/清除后服务会立即从数据库重新加载候选模型并替换路由器，无需重启
+
+安全说明：
+
+- 厂商 API Key 使用 Fernet（AES-128-CBC + HMAC）对称加密后存入 `api_key_cipher` 字段，数据库不保存明文
+- 加密密钥文件默认是 `backend/data/secret.key`，首次保存配置时自动生成（已 gitignore），也可通过 `AI_SECRET_KEY_FILE` 环境变量指定路径；请妥善备份，丢失后无法解密已保存的密钥
+- 任何接口都不会回传厂商 API Key 明文，前端只显示末四位
+
+支持 7 家 OpenAI 兼容协议的免费模型厂商：
+
+| 厂商标识 | 显示名称 | 默认接口地址 | 默认模型 | 默认优先级 |
+| --- | --- | --- | --- | --- |
+| `zhipu` | 智谱 BigModel | `https://open.bigmodel.cn/api/paas/v4` | `glm-4-flash` | 10 |
+| `deepseek` | DeepSeek | `https://api.deepseek.com/v1` | `deepseek-chat` | 20 |
+| `siliconflow` | 硅基流动 SiliconFlow | `https://api.siliconflow.cn/v1` | `Qwen/Qwen2.5-7B-Instruct` | 30 |
+| `dashscope` | 通义千问 DashScope | `https://dashscope.aliyuncs.com/compatible-mode/v1` | `qwen-turbo` | 40 |
+| `groq` | Groq | `https://api.groq.com/openai/v1` | `llama-3.3-70b-versatile` | 50 |
+| `openrouter` | OpenRouter | `https://openrouter.ai/api/v1` | `meta-llama/llama-3.3-70b-instruct:free` | 60 |
+| `gemini` | Google Gemini | `https://generativelanguage.googleapis.com/v1beta/openai` | `gemini-2.0-flash` | 70 |
+
+字段规则：
+
+- `api_key`：该厂商 API Key；未填写或已停用的厂商会被自动跳过
+- `models`：逗号分隔的模型列表，留空使用默认模型；支持 `模型名@2026-12-31T23:59:59+08:00` 为单个模型单独设置免费截止时间
+- `free_until`：该厂商所有模型的免费截止时间（ISO 8601，如 `2026-12-31T23:59:59+08:00`），过期后自动跳过
+- `base_url`：自定义接口地址（可选，需以 `http://` 或 `https://` 开头；留空使用默认地址）
+- `priority`：`0-9999` 的整数，数字越小越靠前；相同优先级按上表内置顺序
+- `enabled`：是否启用该厂商
+- 各厂商的免费模型名称会随时间调整，请以厂商控制台为准，在后台页面修改模型列表即可
+
+### 自动切换规则
+
+1. 按候选顺序尝试模型；模型配置的 `free_until` 已过期（`free_expired`）直接跳过。
+2. 某个模型调用失败时，根据错误类型让该模型进入冷却（`cooldown`），继续尝试下一个候选：
+   - 额度耗尽 / 余额不足 / 免费额度用完 / 401/403 密钥失效：冷却 `AI_EXHAUSTED_COOLDOWN_SECONDS`（默认 1800 秒）
+   - 429 限流：优先使用响应头 `Retry-After`，否则冷却 `AI_RATE_LIMIT_COOLDOWN_SECONDS`（默认 60 秒）
+   - 其他错误（5xx、网络异常、400 等）：冷却 `AI_ERROR_COOLDOWN_SECONDS`（默认 15 秒）
+3. 每次切换都把**同一份完整 messages 上下文**发给下一个模型，因此新厂商可以接着上文继续对话。
+4. 冷却结束后该模型会自动恢复尝试；当所有已配置模型都在冷却中或免费期已过时，接口返回 `503` 和 `all_models_exhausted`，并记录失败日志。
+5. 路由状态保存在进程内存中，重启服务后重置；修改厂商配置后路由器会立即重建并重新加载当前配置。
+
+## Docker
+
+仓库根目录提供 `Dockerfile`、`docker-compose.yml`、`docker-compose.with-mysql.yml`，前端构建产物与后端在同一个镜像中，后端通过 `AI_STATIC_DIR=/app/frontend/dist` 托管页面。
+
+```powershell
+cd D:\py_workspace\ai_model_assistant
+copy backend\.env.example backend\.env   # 已有 backend\.env 可跳过
+
+# 连接外部 MySQL（读取 backend/.env）
+docker compose up -d --build
+
+# 或叠加一个容器内 MySQL 8.0
+docker compose -f docker-compose.yml -f docker-compose.with-mysql.yml up -d --build
+```
+
+- 访问地址：http://127.0.0.1:8000（可用 `APP_PORT` 修改映射端口）
+- 镜像内以非 root 用户运行，后端监听 `0.0.0.0:8000`，健康检查为 `GET /api/health`
+- 加密密钥保存在命名卷 `ai_secret_data` 的 `/app/data/secret.key`，不要用 `docker compose down -v` 误删
+- 镜像构建不包含 `backend/.env` 与 `backend/data`，敏感配置只在运行时注入；厂商 API Key 仍然登录后台“厂商 API Key 配置”页面填写
+
+## HTTP API
+
+### 管理后台接口（会话 Cookie 认证）
+
+| 方法 | 路径 | 权限 | 说明 |
+| --- | --- | --- | --- |
+| `GET` | `/api/health` | 公开 | 健康检查 |
+| `POST` | `/api/auth/register` | 公开 | `{"username","password"}`，注册并自动登录；**首个注册用户自动成为管理员** |
+| `POST` | `/api/auth/login` | 公开 | 登录并写入 HttpOnly `session` Cookie |
+| `POST` | `/api/auth/logout` | 登录 | 退出登录 |
+| `GET` | `/api/auth/me` | 登录 | 当前登录用户 |
+| `GET` | `/api/keys` | 登录 | API Key 列表（普通用户仅自己，管理员可见全部） |
+| `POST` | `/api/keys` | 登录 | `{"name"}` 创建 API Key，响应中 `key` 为完整明文（仅此一次） |
+| `DELETE` | `/api/keys/<id>` | 登录 | 删除（软吊销）API Key，管理员可删任意，普通用户仅自己的 |
+| `GET` | `/api/stats` | 登录 | 用量统计；普通用户仅自己，管理员可加 `?scope=all` 查看全部用户；支持 `&key_id=<id>` |
+| `GET` | `/api/providers` | 登录 | 已加载的免费模型渠道及状态（可用 / 冷却中 / 免费期已过），附 `known_providers` |
+| `GET` | `/api/provider-configs` | 管理员 | 查看全部厂商配置（厂商 API Key 仅返回脱敏信息） |
+| `PUT` | `/api/provider-configs/<id>` | 管理员 | 保存厂商配置并立即重载路由 |
+| `DELETE` | `/api/provider-configs/<id>` | 管理员 | 清除厂商配置并立即重载路由 |
+
+### 统一调用接口（Bearer 项目 API Key 认证）
+
+```bash
+curl -X POST http://127.0.0.1:8000/v1/chat/completions \
+  -H "Authorization: Bearer sk-aima-你的密钥" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "auto",
+    "messages": [
+      {"role": "system", "content": "你是一个乐于助人的助手"},
+      {"role": "user", "content": "你好"}
+    ]
+  }'
+```
+
+- 兼容 OpenAI Chat Completions 请求 / 响应格式，`model` 字段可随意填写（由后端自动路由）；响应额外包含 `provider`（最终命中的厂商标识）
+- 成功响应中 `usage` 包含 `prompt_tokens` / `completion_tokens` / `total_tokens`
+- 上下文由客户端在每次请求的 `messages` 中携带（标准 OpenAI 用法），切换厂商时后端原样传递完整历史
+- 全部模型不可用时返回 `503`：`{"error":{"code":"all_models_exhausted",...},"attempts":[...]}`
+- `GET /v1/models`（同样需要 Bearer Key）返回当前已加载的模型列表
+
+## 测试
+
+```powershell
+cd D:\py_workspace\ai_model_assistant\backend
+pytest
+```
+
+测试会自动读取 `backend/.env` 的 MySQL 连接信息，使用独立的 `ai_model_assistant_test` 数据库并在结束后清理，不影响正式库 `ai_model_assistant`；加密密钥使用临时文件，不会写入 `backend/data/`。
+
+## 其它环境变量
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `AI_SESSION_DAYS` | `7` | 登录会话有效天数 |
+| `AI_COOKIE_SECURE` | `0` | 设为 `1` 时 Cookie 附加 `Secure`（HTTPS 部署） |
+| `AI_STATIC_DIR` | `frontend/dist` | 后端托管的前端构建产物目录 |
+| `AI_SECRET_KEY_FILE` | `backend/data/secret.key` | 厂商 API Key 加密密钥文件路径 |
+| `AI_EXHAUSTED_COOLDOWN_SECONDS` | `1800` | 额度耗尽 / 密钥失效等错误后的冷却秒数 |
+| `AI_RATE_LIMIT_COOLDOWN_SECONDS` | `60` | 限流（无 `Retry-After` 时）冷却秒数 |
+| `AI_ERROR_COOLDOWN_SECONDS` | `15` | 其他错误的冷却秒数 |

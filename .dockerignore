@@ -1,0 +1,33 @@
+# Git 与编辑器
+.git
+.gitignore
+.idea
+.vscode
+
+# Python
+**/__pycache__
+**/*.py[cod]
+**/.pytest_cache
+**/.ruff_cache
+**/.mypy_cache
+**/.venv
+**/venv
+**/*.egg-info
+backend/tests
+
+# 本地配置与密钥（运行时通过 env_file / volume 注入，不打进镜像）
+backend/.env
+backend/.env.*
+!backend/.env.example
+backend/data
+
+# 前端依赖与本地构建产物（镜像内重新构建）
+frontend/node_modules
+frontend/dist
+frontend/.env
+frontend/.env.*
+!frontend/.env.example
+
+# 其它
+*.log
+.DS_Store

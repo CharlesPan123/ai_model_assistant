@@ -1,0 +1,36 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+env/
+
+# Node
+node_modules/
+dist/
+*.local
+
+# 环境变量与本地配置
+.env
+.env.*
+!.env.example
+
+# 本地加密密钥（用于加密保存厂商 API Key，切勿提交到仓库）
+backend/data/
+*.key
+
+# 测试与工具缓存
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# 编辑器
+.vscode/
+.idea/
+.DS_Store

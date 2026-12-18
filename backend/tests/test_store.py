@@ -1,0 +1,218 @@
+import pytest
+
+from ai_model_assistant import api_keys, auth, usage
+from ai_model_assistant.api_keys import ApiKeyError
+from ai_model_assistant.auth import AuthError
+
+
+# ---------- 用户与登录 ----------
+
+
+def test_first_user_becomes_admin_and_duplicate_username_rejected(mysql_conn) -> None:
+    admin = auth.register_user(mysql_conn, "alice", "secret123")
+    assert admin["is_admin"] is True
+    assert admin["username"] == "alice"
+
+    second = auth.register_user(mysql_conn, "bob", "secret456")
+    assert second["is_admin"] is False
+
+    with pytest.raises(AuthError) as exc_info:
+        auth.register_user(mysql_conn, "ALICE", "another123")
+    assert exc_info.value.status == 409
+
+
+@pytest.mark.parametrize(
+    "username,password,fragment",
+    [
+        ("ab", "secret123", "用户名"),
+        ("bad name!", "secret123", "用户名"),
+        ("alice", "123", "密码"),
+        ("alice", "x" * 200, "密码"),
+    ],
+)
+def test_register_validates_input(mysql_conn, username, password, fragment) -> None:
+    with pytest.raises(AuthError) as exc_info:
+        auth.register_user(mysql_conn, username, password)
+    assert exc_info.value.status == 400
+    assert fragment in exc_info.value.message
+
+
+def test_authenticate_and_sessions(mysql_conn) -> None:
+    user = auth.register_user(mysql_conn, "alice", "secret123")
+
+    assert auth.authenticate_user(mysql_conn, "alice", "secret123")["id"] == user["id"]
+    with pytest.raises(AuthError) as exc_info:
+        auth.authenticate_user(mysql_conn, "alice", "wrong-password")
+    assert exc_info.value.status == 401
+
+    token = auth.create_session(mysql_conn, user["id"], days=7)
+    assert auth.get_user_by_session(mysql_conn, token)["username"] == "alice"
+    assert auth.get_user_by_session(mysql_conn, "invalid-token") is None
+    assert auth.get_user_by_session(mysql_conn, token, now=4_000_000_000) is None
+
+    auth.delete_session(mysql_conn, token)
+    assert auth.get_user_by_session(mysql_conn, token) is None
+
+
+# ---------- API Key ----------
+
+
+def test_api_key_lifecycle_and_permissions(mysql_conn) -> None:
+    admin = auth.register_user(mysql_conn, "alice", "secret123")
+    bob = auth.register_user(mysql_conn, "bob", "secret456")
+
+    item, raw_key = api_keys.create_key(mysql_conn, admin["id"], "客服机器人")
+    assert item["name"] == "客服机器人"
+    assert item["owner"] == "alice"
+    assert raw_key.startswith("sk-aima-")
+    assert raw_key not in item["key"]
+    assert item["key"].startswith(raw_key[: len("sk-aima-") + 4])
+    assert item["key"].endswith(raw_key[-4:])
+
+    # 明文两次生成不应相同
+    _, raw_key2 = api_keys.create_key(mysql_conn, bob["id"], "bob-key")
+    assert raw_key2 != raw_key
+
+    assert api_keys.verify_key(mysql_conn, raw_key)["user_id"] == admin["id"]
+    assert api_keys.verify_key(mysql_conn, "sk-aima-not-exists") is None
+
+    admin_keys = api_keys.list_keys(mysql_conn, admin["id"])
+    all_keys = api_keys.list_keys(mysql_conn)
+    assert [k["name"] for k in admin_keys] == ["客服机器人"]
+    assert len(all_keys) == 2
+
+    # 普通用户不能删除他人的 Key
+    with pytest.raises(ApiKeyError) as exc_info:
+        api_keys.revoke_key(mysql_conn, item["id"], bob)
+    assert exc_info.value.status == 403
+
+    # 管理员可以删除任意 Key
+    api_keys.revoke_key(mysql_conn, item["id"], admin)
+    assert api_keys.verify_key(mysql_conn, raw_key) is None
+    assert [k["name"] for k in api_keys.list_keys(mysql_conn)] == ["bob-key"]
+
+    with pytest.raises(ApiKeyError) as exc_info:
+        api_keys.revoke_key(mysql_conn, item["id"], admin)
+    assert exc_info.value.status == 404
+
+
+def test_api_key_name_validation(mysql_conn) -> None:
+    user = auth.register_user(mysql_conn, "alice", "secret123")
+    with pytest.raises(ApiKeyError):
+        api_keys.create_key(mysql_conn, user["id"], "   ")
+    with pytest.raises(ApiKeyError):
+        api_keys.create_key(mysql_conn, user["id"], "x" * 60)
+
+
+def test_touch_last_used(mysql_conn) -> None:
+    user = auth.register_user(mysql_conn, "alice", "secret123")
+    item, _ = api_keys.create_key(mysql_conn, user["id"], "k1")
+    assert item["last_used_at"] is None
+
+    api_keys.touch_last_used(mysql_conn, item["id"])
+    refreshed = api_keys.list_keys(mysql_conn, user["id"])[0]
+    assert refreshed["last_used_at"] is not None
+
+
+# ---------- 用量统计 ----------
+
+
+def test_log_request_and_stats_queries(mysql_conn) -> None:
+    admin = auth.register_user(mysql_conn, "alice", "secret123")
+    bob = auth.register_user(mysql_conn, "bob", "secret456")
+    key_a, _ = api_keys.create_key(mysql_conn, admin["id"], "alice-key")
+    key_b, _ = api_keys.create_key(mysql_conn, bob["id"], "bob-key")
+
+    usage.log_request(
+        mysql_conn,
+        user_id=admin["id"],
+        api_key_id=key_a["id"],
+        provider="zhipu",
+        provider_name="智谱 BigModel",
+        model="glm-4-flash",
+        status="success",
+        duration_ms=1200,
+        failover_count=0,
+        attempts=[{"provider": "zhipu", "model": "glm-4-flash", "status": "success"}],
+        prompt_tokens=100,
+        completion_tokens=50,
+        total_tokens=150,
+    )
+    usage.log_request(
+        mysql_conn,
+        user_id=admin["id"],
+        api_key_id=key_a["id"],
+        provider="groq",
+        provider_name="Groq",
+        model="llama-free",
+        status="success",
+        duration_ms=800,
+        failover_count=1,
+        attempts=[
+            {"provider": "zhipu", "model": "glm-4-flash", "status": "error"},
+            {"provider": "groq", "model": "llama-free", "status": "success"},
+        ],
+        prompt_tokens=20,
+        completion_tokens=10,
+        total_tokens=30,
+    )
+    usage.log_request(
+        mysql_conn,
+        user_id=bob["id"],
+        api_key_id=key_b["id"],
+        provider="",
+        provider_name="",
+        model="",
+        status="failed",
+        duration_ms=300,
+        failover_count=1,
+        attempts=[{"status": "error"}],
+        error="所有已接入的免费模型当前均不可用或免费额度已耗尽",
+    )
+
+    stats = usage.get_stats(mysql_conn)
+    assert stats["totals"]["requests"] == 3
+    assert stats["totals"]["success"] == 2
+    assert stats["totals"]["failed"] == 1
+    assert stats["totals"]["total_duration_ms"] == 2300
+    assert stats["totals"]["avg_duration_ms"] == 767
+    assert stats["totals"]["failover_count"] == 2
+    assert stats["totals"]["total_tokens"] == 180
+
+    providers = {(p["provider"], p["model"]): p for p in stats["by_provider"]}
+    assert set(providers) == {("zhipu", "glm-4-flash"), ("groq", "llama-free")}
+    assert providers[("groq", "llama-free")]["provider_name"] == "Groq"
+    assert providers[("zhipu", "glm-4-flash")]["requests"] == 1
+    assert providers[("zhipu", "glm-4-flash")]["avg_duration_ms"] == 1200
+
+    keys = {k["api_key_id"]: k for k in stats["by_key"]}
+    assert keys[key_a["id"]]["name"] == "alice-key"
+    assert keys[key_a["id"]]["requests"] == 2
+    assert keys[key_a["id"]]["total_duration_ms"] == 2000
+    assert keys[key_a["id"]]["last_used_at"] is not None
+    assert keys[key_b["id"]]["owner"] == "bob"
+
+    users = {u["username"]: u for u in stats["by_user"]}
+    assert users["alice"]["requests"] == 2
+    assert users["alice"]["total_tokens"] == 180
+    assert users["bob"]["requests"] == 1
+
+    recent = stats["recent"]
+    assert len(recent) == 3
+    assert recent[0]["username"] == "bob"
+    assert recent[0]["status"] == "failed"
+    assert recent[1]["key_name"] == "alice-key"
+    assert recent[1]["provider_name"] == "Groq"
+
+    # 仅查看 alice 的数据
+    alice_stats = usage.get_stats(mysql_conn, user_id=admin["id"])
+    assert alice_stats["totals"]["requests"] == 2
+    assert [u["username"] for u in alice_stats["by_user"]] == ["alice"]
+    assert {k["name"] for k in alice_stats["by_key"]} == {"alice-key"}
+
+    # 按 API Key 过滤
+    bob_stats = usage.get_stats(mysql_conn, api_key_id=key_b["id"])
+    assert bob_stats["totals"]["requests"] == 1
+    assert bob_stats["totals"]["failed"] == 1
+    assert bob_stats["by_provider"] == []
+    assert [k["name"] for k in bob_stats["by_key"]] == ["bob-key"]

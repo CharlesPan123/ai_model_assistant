@@ -1,0 +1,238 @@
+# AI Model Assistant
+
+AI 模型助手全栈项目：登录注册 + 后台管理，签发项目专属 API Key；后端聚合多家厂商的免费模型，自动在免费模型之间切换并保持对话上下文，同时统计每个用户 / 每个 Key 使用了哪个厂家的模型、调用耗时多久。
+
+## 功能概览
+
+- **账号体系**：用户名 + 密码注册登录；第一个注册的用户自动成为管理员，普通用户只能看自己的 Key 和统计，管理员可查看全部用户
+- **API Key 管理**：类似 BigModel 后台的 Key 列表（名称 / Key ID / 脱敏 Key / 创建时间 / 上次使用时间 / 所属人 / 删除），完整 Key 仅在创建时显示一次
+- **后台配置厂商 API Key**：管理员登录后在「厂商 API Key 配置」页面填写各厂商的 API Key、模型列表、免费截止时间、接口地址与优先级；密钥加密保存到 MySQL（Fernet 对称加密，仅展示末四位），保存后立即生效，**无需写进 `.env`，也无需重启服务**
+- **免费模型聚合与自动切换**：支持智谱 BigModel、DeepSeek、硅基流动 SiliconFlow、通义千问 DashScope、Groq、OpenRouter、Google Gemini（统一 OpenAI 兼容适配，已填写 API Key 且启用的厂商才参与路由）
+  - 模型免费期已过（可配置截止时间）或接口报错（限流 / 额度耗尽 / 余额不足 / 密钥失效 / 网络异常等）时自动切换到下一个免费模型
+  - 切换时携带同一份完整对话上下文，新厂商可以接着上文继续回答
+  - 直到所有已接入的免费模型都在冷却 / 过期，返回明确错误并在冷却结束后自动恢复
+- **用量统计**：按用户、按 API Key、按厂商 / 模型统计请求数、成功率、累计调用耗时、平均耗时、自动切换次数、Token 用量、最近调用记录
+- **统一 OpenAI 兼容入口**：`POST /v1/chat/completions`，用项目签发的 `sk-aima-...` 作为 Bearer Key 即可调用
+- **MySQL 存储**：数据库 `ai_model_assistant`，5 张表（`users`、`sessions`、`api_keys`、`provider_configs`、`usage_logs`），所有表与字段均有完整中文注释
+
+## 目录结构
+
+```
+ai_model_assistant/
+├── .dockerignore                         # Docker 构建上下文忽略规则
+├── .gitignore
+├── Dockerfile                            # 多阶段构建：Vue 前端 + Python 后端（单镜像）
+├── docker-compose.yml                    # Docker 部署：应用连接外部 MySQL
+├── docker-compose.with-mysql.yml         # 可选：叠加一个容器内 MySQL 8.0
+├── README.md
+├── backend/                              # Python 后端项目（MySQL + 标准库 HTTP 服务）
+│   ├── .env.example                      # 配置示例（MySQL、服务参数；不含厂商 Key）
+│   ├── .env                              # 本地实际配置（已 gitignore）
+│   ├── pyproject.toml                    # 依赖：PyMySQL、cryptography；开发：pytest、ruff
+│   ├── README.md                         # 后端详细文档（接口、切换规则等）
+│   ├── data/secret.key                   # 首次保存厂商 Key 时自动生成的加密密钥（已 gitignore）
+│   ├── src/ai_model_assistant/
+│   │   ├── __init__.py
+│   │   ├── __main__.py                   # python -m ai_model_assistant（CLI）
+│   │   ├── api_keys.py                   # 项目 API Key 创建 / 列表 / 校验 / 吊销
+│   │   ├── assistant.py                  # CLI 对话上下文
+│   │   ├── auth.py                       # 注册、登录、会话管理
+│   │   ├── cli.py                        # 命令行交互入口
+│   │   ├── config.py                     # .env / MySQL 配置
+│   │   ├── db.py                         # MySQL 连接与自动建库建表
+│   │   ├── model_router.py               # 免费模型自动切换路由器
+│   │   ├── provider_configs.py           # 厂商配置（MySQL CRUD + 密钥加密/脱敏）
+│   │   ├── security.py                   # PBKDF2 密码哈希、令牌、Fernet 加解密
+│   │   ├── server.py                     # HTTP API 服务
+│   │   ├── usage.py                      # 调用日志与统计查询
+│   │   ├── prompts/system.txt
+│   │   ├── sql/schema.sql                # MySQL 表结构（完整表注释 + 字段注释）
+│   │   └── providers/
+│   │       ├── __init__.py
+│   │       ├── base.py                   # Provider 抽象接口
+│   │       ├── openai_compat.py          # OpenAI 兼容调用与错误分类
+│   │       └── registry.py               # 免费厂商定义、默认地址/模型与配置解析
+│   └── tests/                            # pytest 测试（使用独立的 ai_model_assistant_test 库）
+│       ├── conftest.py
+│       ├── test_assistant.py
+│       ├── test_provider_configs.py
+│       ├── test_registry.py
+│       ├── test_router.py
+│       ├── test_server.py
+│       └── test_store.py
+└── frontend/                             # Vue 3 + Vite 前端项目
+    ├── .env.example
+    ├── index.html
+    ├── package.json
+    ├── package-lock.json
+    ├── vite.config.js                    # 开发环境将 /api 代理到 http://127.0.0.1:8000
+    └── src/
+        ├── main.js
+        ├── App.vue                       # 登录态判断：未登录显示登录/注册，登录后进入后台
+        ├── api.js                        # 后端接口封装
+        ├── style.css
+        ├── utils/format.js               # 时间、耗时、数字格式化
+        ├── views/
+        │   ├── AuthView.vue              # 登录 / 注册页
+        │   └── DashboardView.vue         # 后台框架（侧边栏 + 顶栏，管理员多一个厂商配置页）
+        └── components/
+            ├── ApiKeysPanel.vue          # API Key 管理
+            ├── StatsPanel.vue            # 使用统计
+            ├── ProvidersPanel.vue        # 模型渠道与可用状态
+            └── ProviderConfigPanel.vue   # 厂商 API Key 配置（管理员）
+```
+
+## 快速开始
+
+### 1. 启动后端（Python 3.10+）
+
+```powershell
+cd D:\py_workspace\ai_model_assistant\backend
+
+# 1) 复制配置并填写 MySQL 连接（backend/.env 已创建，按需确认 MYSQL_* 即可）
+#    厂商 API Key 不要写进 .env，登录后台后在页面中配置
+copy .env.example .env
+
+# 2) 安装依赖
+pip install -e ".[dev]"
+
+# 3) 启动 HTTP API（默认 http://127.0.0.1:8000；首次启动自动创建 ai_model_assistant 库和表）
+ai-assistant-server
+```
+
+MySQL 库表也可手动初始化：`python -m ai_model_assistant.db`（会创建 `ai_model_assistant` 数据库及带注释的 5 张表）。
+
+### 2. 启动前端（Node.js 18+）
+
+```powershell
+cd D:\py_workspace\ai_model_assistant\frontend
+npm install
+npm run dev        # 打开 http://localhost:5173
+```
+
+开发状态下 `/api` 请求由 Vite 代理到 `http://127.0.0.1:8000`。生产部署可先 `npm run build`，然后直接访问后端地址 `http://127.0.0.1:8000`（后端会自动托管 `frontend/dist`）。
+
+### 3. 使用流程
+
+1. 打开前端页面，注册账号（第一个注册的账号自动成为管理员）并登录进入后台
+2. 管理员进入「**厂商 API Key 配置**」页面，点击对应厂商的“配置”，填写该厂商的 API Key（可选填写模型列表、免费截止时间、接口地址、优先级、是否启用）并保存
+   - 密钥加密后保存到 MySQL，页面后续只显示末四位；保存后路由立即生效，无需重启后端
+   - 未填写 API Key 或已停用的厂商会被自动跳过
+3. 在「模型渠道」查看已加载的免费模型及状态（可用 / 冷却中 / 免费期已过）
+4. 在「API Key 管理」中点击“新建 API Key”，复制创建时显示的 `sk-aima-...` 完整密钥
+5. 用项目 API Key 调用统一入口：
+
+```bash
+curl -X POST http://127.0.0.1:8000/v1/chat/completions \
+  -H "Authorization: Bearer sk-aima-你的密钥" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"auto","messages":[{"role":"user","content":"你好"}]}'
+```
+
+Python（openai SDK）示例：
+
+```python
+from openai import OpenAI
+
+client = OpenAI(api_key="sk-aima-你的密钥", base_url="http://127.0.0.1:8000/v1")
+resp = client.chat.completions.create(
+    model="auto",
+    messages=[{"role": "user", "content": "你好"}],
+)
+print(resp.choices[0].message.content)
+```
+
+6. 回到后台「使用统计」查看每个用户 / API Key 使用了哪个厂商和模型、累计耗时、切换次数与 Token 用量。
+
+## 后台配置的免费模型厂商
+
+| 厂商标识 | 显示名称 | 默认接口地址 | 默认模型 | 默认优先级 |
+| --- | --- | --- | --- | --- |
+| `zhipu` | 智谱 BigModel | `https://open.bigmodel.cn/api/paas/v4` | `glm-4-flash` | 10 |
+| `deepseek` | DeepSeek | `https://api.deepseek.com/v1` | `deepseek-chat` | 20 |
+| `siliconflow` | 硅基流动 SiliconFlow | `https://api.siliconflow.cn/v1` | `Qwen/Qwen2.5-7B-Instruct` | 30 |
+| `dashscope` | 通义千问 DashScope | `https://dashscope.aliyuncs.com/compatible-mode/v1` | `qwen-turbo` | 40 |
+| `groq` | Groq | `https://api.groq.com/openai/v1` | `llama-3.3-70b-versatile` | 50 |
+| `openrouter` | OpenRouter | `https://openrouter.ai/api/v1` | `meta-llama/llama-3.3-70b-instruct:free` | 60 |
+| `gemini` | Google Gemini | `https://generativelanguage.googleapis.com/v1beta/openai` | `gemini-2.0-flash` | 70 |
+
+- **模型列表**：逗号分隔，留空使用默认模型；支持 `模型名@2026-12-31T23:59:59+08:00` 为单个模型设置免费截止时间
+- **免费截止时间**：ISO 8601 格式（如 `2026-12-31T23:59:59+08:00`），过期后该厂商所有模型自动跳过
+- **优先级**：`0-9999` 的整数，数字越小越靠前；相同优先级按上表内置顺序
+- **启用**：取消启用后该厂商不参与路由
+- 各厂商的免费模型名称可能随时间调整，请以厂商控制台为准，在配置页面修改模型列表即可
+- 加密密钥文件默认为 `backend/data/secret.key`（首次保存配置时自动生成，已 gitignore），请妥善备份；也可用环境变量 `AI_SECRET_KEY_FILE` 指定其它路径。密钥文件丢失后已保存的厂商 API Key 将无法解密，需要在页面重新填写
+
+## Docker 部署
+
+项目提供一个多阶段 `Dockerfile`（Node 构建前端 → Python 运行时托管前端与 API），无需在宿主机安装 Python 或 Node。
+
+### 方式一：连接已有 MySQL（默认，使用 `backend/.env`）
+
+```powershell
+cd D:\py_workspace\ai_model_assistant
+
+# 确认 backend\.env 中的 MySQL 连接信息（不存在时先复制 backend\.env.example）
+copy backend\.env.example backend\.env
+
+# 构建并启动（首次会自动建库建表）
+docker compose up -d --build
+
+# 查看日志 / 健康状态
+docker compose logs -f ai-model-assistant
+docker compose ps
+```
+
+启动完成后访问 http://127.0.0.1:8000 ，然后注册首个管理员账号并在「厂商 API Key 配置」页面填写厂商 Key。
+
+- 修改宿主机端口：`$env:APP_PORT=8080; docker compose up -d`（访问 http://127.0.0.1:8080）
+- 国内网络构建慢时可指定镜像源：
+  ```powershell
+  $env:NPM_REGISTRY="https://registry.npmmirror.com"
+  $env:PIP_INDEX_URL="https://pypi.tuna.tsinghua.edu.cn/simple"
+  docker compose up -d --build
+  ```
+- `backend/.env` 中的 `MYSQL_HOST` 如果填的是 `127.0.0.1`，容器内无法访问宿主机 MySQL，请改为宿主机 IP 或 `host.docker.internal`（compose 已添加 `host-gateway` 映射）
+- 厂商 API Key 不要写进 `.env`，仍然登录后台页面配置；加密密钥保存在命名卷 `ai_secret_data`（容器内 `/app/data/secret.key`）
+- 停止服务：`docker compose down`（**不要**加 `-v`，否则会删除保存加密密钥的卷，已保存的厂商 Key 将无法解密）
+
+### 方式二：同时启动容器内 MySQL 8.0
+
+```powershell
+# MySQL root 密码默认 aima_root_password，可先设置 $env:MYSQL_ROOT_PASSWORD 覆盖
+docker compose -f docker-compose.yml -f docker-compose.with-mysql.yml up -d --build
+```
+
+该方式会启动 `mysql` 服务并让应用通过内部网络连接，数据保存在命名卷 `ai_mysql_data` 中，不需要提前准备 MySQL。首次启动后同样访问 http://127.0.0.1:8000 。`docker compose down -v` 会同时清空 MySQL 数据与加密密钥，请谨慎使用。
+
+> 以上 compose 命令同样适用于安装了 Docker Desktop 的 Windows / macOS 或带 Docker Compose v2 的 Linux 服务器。
+
+## 模型切换与上下文说明
+
+- 每次 `POST /v1/chat/completions` 按优先级顺序尝试免费模型；免费期已过、限流（429）、额度 / 余额耗尽、密钥失效、5xx / 网络异常等都会触发切换到下一个模型
+- 切换时同一请求的 `messages` 原样发给新模型，保证当前请求上下文不丢失；多轮对话请按 OpenAI 标准方式在每次请求中传入完整历史（包含之前模型生成的 assistant 回复），新模型即可接着上文继续
+- 失败模型进入冷却（默认：额度耗尽 / 密钥失效 30 分钟、限流 60 秒、其他错误 15 秒，均可用环境变量调整），冷却结束后自动恢复
+- 当所有已接入模型都不可用或免费期已过，返回 HTTP 503（`all_models_exhausted`），本次失败调用同样会记录到用量统计
+
+## 数据库表（MySQL）
+
+数据库：`ai_model_assistant`（`utf8mb4` / `utf8mb4_unicode_ci`），建表 SQL 见 `backend/src/ai_model_assistant/sql/schema.sql`。
+
+| 表名 | 表注释 | 说明 |
+| --- | --- | --- |
+| `users` | 用户表 | 用户名、PBKDF2 密码哈希、是否管理员、创建时间 |
+| `sessions` | 用户登录会话表 | 会话令牌哈希、所属用户、创建 / 过期时间 |
+| `api_keys` | 项目 API Key 表 | Key ID、名称、Key 哈希、脱敏前缀 / 末四位、所属用户、创建 / 上次使用 / 吊销时间 |
+| `provider_configs` | 模型厂商配置表 | 厂商标识、API Key 密文与末四位、自定义接口地址、模型列表、免费截止时间、启用状态、优先级、修改人、创建 / 更新时间 |
+| `usage_logs` | API 调用用量日志表 | 用户、API Key、命中的厂商 / 模型、状态、总耗时、切换次数、各模型尝试明细 JSON、Token 用量、错误信息、调用时间 |
+
+所有表与字段均带有中文 `COMMENT` 注释；表之间通过外键关联（用户删除时级联删除会话与 Key，配置修改人置空）。
+
+## 测试
+
+```powershell
+cd D:\py_workspace\ai_model_assistant\backend
+pytest
+```
+
+测试会自动读取 `backend/.env` 的 MySQL 配置，使用独立测试库 `ai_model_assistant_test`（测试结束自动删除），不会影响正式库。测试还会使用临时加密密钥文件，不会写入 `backend/data/`。

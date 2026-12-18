@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ai-model-assistant"
+version = "0.1.0"
+description = "AI 模型助手后端：账号登录注册、API Key 管理、免费模型自动切换路由与用量统计（MySQL）"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "ai_model_assistant contributors" }]
+dependencies = [
+    "PyMySQL>=1.1",
+    "cryptography>=42.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.5",
+]
+
+[project.scripts]
+ai-assistant = "ai_model_assistant.cli:main"
+ai-assistant-server = "ai_model_assistant.server:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+ai_model_assistant = ["prompts/*.txt", "sql/*.sql"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"

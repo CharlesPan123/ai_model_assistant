@@ -1,0 +1,46 @@
+# 生产/默认部署：构建一个应用镜像（前端静态页面由后端托管），连接外部 MySQL。
+# 使用前先确认 backend/.env 中的 MySQL 连接配置（参考 backend/.env.example），然后：
+#   docker compose up -d --build
+# 访问 http://127.0.0.1:8000
+
+services:
+  ai-model-assistant:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        # 网络受限时可改为镜像源，例如：
+        #   NPM_REGISTRY=https://registry.npmmirror.com
+        #   PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
+        NPM_REGISTRY: ${NPM_REGISTRY:-https://registry.npmjs.org}
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.org/simple}
+    image: ai-model-assistant:latest
+    container_name: ai-model-assistant
+    restart: unless-stopped
+    ports:
+      - "${APP_PORT:-8000}:8000"
+    # MySQL 连接信息从 backend/.env 读取（不要写进镜像）
+    env_file:
+      - ./backend/.env
+    environment:
+      AI_STATIC_DIR: /app/frontend/dist
+      AI_SECRET_KEY_FILE: /app/data/secret.key
+    volumes:
+      # 持久化加密密钥 secret.key（丢失后需在后台重新填写各厂商 API Key）
+      - ai_secret_data:/app/data
+    # 便于容器访问宿主机上的 MySQL（若使用 host.docker.internal）
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3)"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+volumes:
+  ai_secret_data:

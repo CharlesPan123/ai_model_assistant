@@ -1,0 +1,47 @@
+# 可选：在 Docker 中额外启动一个 MySQL 8.0，应用通过内部网络连接它，不依赖外部数据库。
+# 用法（与默认 compose 文件叠加）：
+#   docker compose -f docker-compose.yml -f docker-compose.with-mysql.yml up -d --build
+# 访问 http://127.0.0.1:8000
+#
+# 说明：
+# - MySQL root 密码默认 aima_root_password，可通过环境变量 MYSQL_ROOT_PASSWORD 覆盖
+# - 首次启动后 MySQL 会自动创建 ai_model_assistant 数据库，后端启动时再自动建表
+# - 数据保存在命名卷 ai_mysql_data 中；执行 docker compose down -v 会清空数据库与密钥
+
+services:
+  mysql:
+    image: mysql:8.0
+    container_name: ai-model-assistant-mysql
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-aima_root_password}
+      MYSQL_DATABASE: ai_model_assistant
+      TZ: UTC
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+    volumes:
+      - ai_mysql_data:/var/lib/mysql
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - "mysqladmin ping -h 127.0.0.1 -uroot -p$$MYSQL_ROOT_PASSWORD --silent"
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 20s
+
+  ai-model-assistant:
+    environment:
+      # environment 优先级高于 env_file，这里覆盖为容器内的 mysql 服务
+      MYSQL_HOST: mysql
+      MYSQL_PORT: "3306"
+      MYSQL_USER: root
+      MYSQL_PASSWORD: ${MYSQL_ROOT_PASSWORD:-aima_root_password}
+      MYSQL_DATABASE: ai_model_assistant
+    depends_on:
+      mysql:
+        condition: service_healthy
+
+volumes:
+  ai_mysql_data:
