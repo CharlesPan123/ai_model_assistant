@@ -45,3 +45,4 @@ services:
 
 volumes:
   ai_mysql_data:
+    name: ai_model_assistant_mysql

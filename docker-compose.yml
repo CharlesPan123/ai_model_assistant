@@ -44,3 +44,4 @@ services:
 
 volumes:
   ai_secret_data:
+    name: ai_model_assistant_secret

@@ -24,6 +24,10 @@ ai_model_assistant/
 ├── Dockerfile                            # 多阶段构建：Vue 前端 + Python 后端（单镜像）
 ├── docker-compose.yml                    # Docker 部署：应用连接外部 MySQL
 ├── docker-compose.with-mysql.yml         # 可选：叠加一个容器内 MySQL 8.0
+├── deploy/                               # Nginx 反向代理部署
+│   ├── docker-compose.yml                # 应用（不直接暴露端口）+ Nginx 容器
+│   ├── nginx.docker.conf                 # 容器内 Nginx 配置（转发到 ai-model-assistant:8000）
+│   └── nginx.conf.example                # 宿主机 Nginx 配置示例（转发到 127.0.0.1:8000）
 ├── README.md
 ├── backend/                              # Python 后端项目（MySQL + 标准库 HTTP 服务）
 │   ├── .env.example                      # 配置示例（MySQL、服务参数；不含厂商 Key）
@@ -206,6 +210,37 @@ docker compose -f docker-compose.yml -f docker-compose.with-mysql.yml up -d --bu
 该方式会启动 `mysql` 服务并让应用通过内部网络连接，数据保存在命名卷 `ai_mysql_data` 中，不需要提前准备 MySQL。首次启动后同样访问 http://127.0.0.1:8000 。`docker compose down -v` 会同时清空 MySQL 数据与加密密钥，请谨慎使用。
 
 > 以上 compose 命令同样适用于安装了 Docker Desktop 的 Windows / macOS 或带 Docker Compose v2 的 Linux 服务器。
+
+### 方式三：Nginx 反向代理（推荐生产使用）
+
+`deploy/` 目录提供带 Nginx 的部署编排：应用容器只在 Docker 内部网络暴露 `8000`，由 Nginx 容器统一接收外部 HTTP 请求（默认 80 端口）并反向代理到应用。
+
+```powershell
+cd D:\py_workspace\ai_model_assistant\deploy
+
+# 连接已有 MySQL：读取仓库根目录的 backend/.env
+docker compose up -d --build
+
+# 可选：改对外端口，例如 8080
+$env:HTTP_PORT=8080; docker compose up -d
+
+# 查看状态 / Nginx 日志
+docker compose ps
+docker compose logs -f nginx
+```
+
+启动后访问 http://127.0.0.1 （或 `http://服务器IP`、`http://127.0.0.1:8080`）。前端静态页面、`/api/*` 管理接口和 `/v1/*` OpenAI 兼容接口都走同一个 Nginx 入口。
+
+- Nginx 配置：`deploy/nginx.docker.conf`（已挂载到容器 `/etc/nginx/conf.d/default.conf`），开启 `resolver 127.0.0.11` 动态解析应用容器名，应用容器重建后无需重启 Nginx
+- 若想同时启动容器内 MySQL 8.0（不连接现有 MySQL），在仓库根目录执行：
+  ```powershell
+  cd D:\py_workspace\ai_model_assistant
+  docker compose -f deploy/docker-compose.yml -f docker-compose.with-mysql.yml up -d --build
+  ```
+- 加密密钥卷已固定命名为 `ai_model_assistant_secret`，与根目录 `docker-compose.yml` 共用；停止时用 `docker compose down`，**不要加 `-v`**
+- 如果之前用根目录 `docker-compose.yml` 启动过，先执行 `docker compose down`，避免同名容器 `ai-model-assistant` 冲突
+- 配置域名 / HTTPS：编辑 `deploy/nginx.docker.conf` 的 `server_name`，或在宿主机 Nginx / 云负载均衡上终止 HTTPS、再转发到 Nginx 容器的 80 端口；服务器防火墙需放行对应端口（默认 80 或 `HTTP_PORT`）
+- 使用宿主机已有 Nginx 时，可复制 `deploy/nginx.conf.example` 到 Nginx 配置目录，修改 `server_name` 后执行 `nginx -t && nginx -s reload`（上游地址为 `http://127.0.0.1:8000`，适用于应用直接跑在宿主机或使用根目录 compose 暴露 8000 端口的情况）
 
 ## 模型切换与上下文说明
 

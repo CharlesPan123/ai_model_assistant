@@ -1,0 +1,67 @@
+# 宿主机 Nginx 反向代理示例（不经过 Docker Nginx 时使用）
+#
+# 使用方式：
+#   1. 先确保后端已运行在 127.0.0.1:8000（Docker 方式或本机方式均可）
+#   2. 将本文件复制到 Nginx 配置目录，例如：
+#        Linux:   /etc/nginx/conf.d/ai-model-assistant.conf
+#        Windows: <nginx安装目录>/conf/conf.d/ai-model-assistant.conf
+#   3. 将 server_name 改为你的域名或服务器 IP
+#   4. 检查并重载：nginx -t && nginx -s reload
+#
+# 说明：前端静态页面与 /api、/v1 接口都由后端统一提供，因此只需要把 / 整体反向代理到后端即可。
+
+server {
+    listen 80;
+    listen [::]:80;
+    server_name your-domain.com;
+
+    # 限制请求体大小（与后端 MAX_BODY_BYTES = 1MB 基本一致）
+    client_max_body_size 2m;
+    server_tokens off;
+
+    location / {
+        proxy_pass http://127.0.0.1:8000;
+        proxy_http_version 1.1;
+
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Connection "";
+
+        proxy_connect_timeout 10s;
+        # 大模型回答可能较慢，适当放宽读写超时
+        proxy_send_timeout 300s;
+        proxy_read_timeout 300s;
+        proxy_buffering off;
+    }
+}
+
+# ---------- 可选：HTTPS 配置示例（申请证书后取消注释并修改域名/证书路径） ----------
+# server {
+#     listen 443 ssl;
+#     listen [::]:443 ssl;
+#     http2 on;
+#     server_name your-domain.com;
+#
+#     ssl_certificate     /etc/nginx/ssl/your-domain.com.crt;
+#     ssl_certificate_key /etc/nginx/ssl/your-domain.com.key;
+#     ssl_protocols TLSv1.2 TLSv1.3;
+#
+#     client_max_body_size 2m;
+#     server_tokens off;
+#
+#     location / {
+#         proxy_pass http://127.0.0.1:8000;
+#         proxy_http_version 1.1;
+#         proxy_set_header Host $host;
+#         proxy_set_header X-Real-IP $remote_addr;
+#         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+#         proxy_set_header X-Forwarded-Proto $scheme;
+#         proxy_set_header Connection "";
+#         proxy_connect_timeout 10s;
+#         proxy_send_timeout 300s;
+#         proxy_read_timeout 300s;
+#         proxy_buffering off;
+#     }
+# }
