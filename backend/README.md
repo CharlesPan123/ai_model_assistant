@@ -154,10 +154,11 @@ docker compose -f docker-compose.yml -f docker-compose.with-mysql.yml up -d --bu
 - 镜像内以非 root 用户运行，后端监听 `0.0.0.0:8000`，健康检查为 `GET /api/health`
 - 加密密钥保存在命名卷 `ai_secret_data` 的 `/app/data/secret.key`，不要用 `docker compose down -v` 误删
 - 镜像构建不包含 `backend/.env` 与 `backend/data`，敏感配置只在运行时注入；厂商 API Key 仍然登录后台“厂商 API Key 配置”页面填写
-- Nginx 反向代理部署见 `deploy/`：`deploy/docker-compose.yml` + `deploy/nginx.docker.conf`（应用仅内部暴露 8000，由 Nginx 对外服务，默认 80 端口 / 可用 `HTTP_PORT` 修改）；宿主机 Nginx 配置示例为 `deploy/nginx.conf.example`
+- Nginx 反向代理部署见 `deploy/`：`deploy/docker-compose.yml` + `deploy/nginx.docker.conf`（应用仅内部暴露 8000，由 Nginx 对外服务，宿主机端口默认 18080，避免与 80 / 8080 等已有服务冲突，可用 `HTTP_PORT` 修改）；宿主机 Nginx 配置示例为 `deploy/nginx.conf.example`
   ```powershell
   cd D:\py_workspace\ai_model_assistant\deploy
   docker compose up -d --build
+  # 访问 http://127.0.0.1:18080
   ```
 
 ## HTTP API
