@@ -96,7 +96,7 @@ def revoke_key(conn: pymysql.connections.Connection, key_id: str, actor: dict) -
         row = cursor.fetchone()
         if row is None:
             raise ApiKeyError("API Key 不存在或已删除", status=404)
-        if not actor.get("is_admin") and row["user_id"] != actor["id"]:
+        if row["user_id"] != actor["id"]:
             raise ApiKeyError("无权删除他人的 API Key", status=403)
         cursor.execute(
             "UPDATE api_keys SET revoked = 1, revoked_at = %s WHERE id = %s",
@@ -113,7 +113,7 @@ def verify_key(conn: pymysql.connections.Connection, raw_key: str | None) -> dic
             """
             SELECT k.*, u.username AS owner, u.is_admin AS owner_is_admin
             FROM api_keys k JOIN users u ON u.id = k.user_id
-            WHERE k.key_hash = %s AND k.revoked = 0
+            WHERE k.key_hash = %s AND k.revoked = 0 AND u.disabled = 0
             """,
             (sha256_hex(raw_key),),
         )

@@ -1,21 +1,25 @@
 """HTTP 服务：账号登录注册、API Key 管理、用量统计与统一 OpenAI 兼容调用入口。
 
+所有功能均按用户（租户）相互隔离：每个用户只能看到并使用自己的 API Key、厂商配置、模型路由与用量统计。
+
 路由一览：
 - GET  /api/health          健康检查
 - POST /api/auth/register   注册（首个用户自动成为管理员）
 - POST /api/auth/login      登录（写入 HttpOnly 会话 Cookie）
 - POST /api/auth/logout     退出登录
 - GET  /api/auth/me         当前登录用户
-- GET  /api/keys            当前用户 API Key 列表（管理员可见全部）
+- GET  /api/keys            当前用户 API Key 列表
 - POST /api/keys            创建 API Key（明文仅返回一次）
-- DELETE /api/keys/<id>     删除（吊销）API Key
-- GET  /api/stats           用量统计（管理员可用 scope=all 查看全部用户）
-- GET  /api/providers       免费模型渠道及可用状态
-- GET  /api/provider-configs          管理员：查看各厂商配置（API Key 仅脱敏展示）
-- PUT  /api/provider-configs/<厂商>   管理员：保存厂商 API Key / 模型 / 免费截止时间 / 优先级
-- DELETE /api/provider-configs/<厂商> 管理员：清除厂商配置
-- POST /v1/chat/completions 统一调用入口（Bearer 项目 API Key），自动切换免费模型
-- GET  /v1/models           可用模型列表（Bearer 项目 API Key）
+- DELETE /api/keys/<id>     删除（吊销）自己的 API Key
+- GET  /api/stats           当前用户用量统计
+- GET  /api/providers       当前用户免费模型渠道及可用状态
+- GET  /api/provider-configs          查看自己各厂商配置（API Key 仅脱敏展示）
+- PUT  /api/provider-configs/<厂商>   保存自己的厂商 API Key / 模型 / 免费截止时间 / 优先级
+- DELETE /api/provider-configs/<厂商> 清除自己的厂商配置
+- GET  /api/admin/users               管理员：查看注册用户列表与总数
+- PUT  /api/admin/users/<id>/disabled 管理员：禁用 / 恢复指定用户登录
+- POST /v1/chat/completions 统一调用入口（Bearer 项目 API Key），按该 Key 所属用户的配置自动切换免费模型
+- GET  /v1/models           当前 API Key 所属用户的可用模型列表（Bearer 项目 API Key）
 """
 
 from __future__ import annotations
@@ -25,14 +29,16 @@ import json
 import mimetypes
 import os
 import sys
+import threading
 import time
 import traceback
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from http import HTTPStatus
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Callable
 from urllib.parse import parse_qs, unquote, urlparse
 
 import pymysql
@@ -43,7 +49,7 @@ from .auth import AuthError
 from .config import DatabaseConfig, load_dotenv
 from .model_router import AllModelsExhaustedError, ModelRouter, build_router
 from .provider_configs import ProviderConfigError
-from .providers.registry import PROVIDER_DEFS
+from .providers.registry import PROVIDER_DEFS, ModelCandidate
 
 MAX_BODY_BYTES = 1024 * 1024  # 1 MB
 SESSION_COOKIE = "session"
@@ -53,10 +59,30 @@ CORS_HEADERS = [("Access-Control-Allow-Origin", "*")]
 @dataclass
 class AppContext:
     db_config: DatabaseConfig
-    router: ModelRouter
+    router_factory: Callable[[list[ModelCandidate]], ModelRouter] = build_router
     session_days: int = 7
     static_dir: Path | None = None
     cookie_secure: bool = False
+    _routers: dict[int, ModelRouter] = field(default_factory=dict, init=False, repr=False)
+    _router_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
+
+    def get_router(self, conn: pymysql.connections.Connection, user_id: int) -> ModelRouter:
+        """获取该用户专属的路由器（按需从该用户自己的厂商配置构建）。"""
+        with self._router_lock:
+            router = self._routers.get(user_id)
+            if router is None:
+                candidates = provider_configs.load_candidates(conn, user_id)
+                router = self.router_factory(candidates)
+                self._routers[user_id] = router
+            return router
+
+    def reload_router(self, conn: pymysql.connections.Connection, user_id: int) -> ModelRouter:
+        """该用户的厂商配置变更后，重建其专属路由器并保留其他用户的状态。"""
+        with self._router_lock:
+            candidates = provider_configs.load_candidates(conn, user_id)
+            router = self.router_factory(candidates)
+            self._routers[user_id] = router
+            return router
 
 
 def _is_truthy(value: str | None) -> bool:
@@ -280,6 +306,9 @@ def make_handler(app: AppContext) -> type[BaseHTTPRequestHandler]:
                 if path == "/api/provider-configs":
                     self._get_provider_configs(conn)
                     return
+                if path == "/api/admin/users":
+                    self._get_admin_users(conn)
+                    return
                 if path == "/v1/models":
                     self._get_v1_models(conn)
                     return
@@ -311,6 +340,10 @@ def make_handler(app: AppContext) -> type[BaseHTTPRequestHandler]:
             if method == "PUT":
                 if path.startswith("/api/provider-configs/"):
                     self._put_provider_config(conn, unquote(path[len("/api/provider-configs/") :]))
+                    return
+                if path.startswith("/api/admin/users/") and path.endswith("/disabled"):
+                    target_id = unquote(path[len("/api/admin/users/") : -len("/disabled")])
+                    self._put_user_disabled(conn, target_id)
                     return
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "接口不存在"})
                 return
@@ -379,8 +412,7 @@ def make_handler(app: AppContext) -> type[BaseHTTPRequestHandler]:
             user = self._require_user(conn)
             if user is None:
                 return
-            scope_user_id = None if user["is_admin"] else user["id"]
-            self._send_json(HTTPStatus.OK, {"keys": api_keys.list_keys(conn, scope_user_id)})
+            self._send_json(HTTPStatus.OK, {"keys": api_keys.list_keys(conn, user["id"])})
 
         def _post_key(self, conn: pymysql.connections.Connection) -> None:
             user = self._require_user(conn)
@@ -417,38 +449,31 @@ def make_handler(app: AppContext) -> type[BaseHTTPRequestHandler]:
             user = self._require_user(conn)
             if user is None:
                 return
-            scope = (query.get("scope") or ["mine"])[0]
-            if scope == "all" and not user["is_admin"]:
-                self._send_json(HTTPStatus.FORBIDDEN, {"error": "只有管理员可以查看全部用户的统计"})
-                return
-            target_user_id = None if scope == "all" else user["id"]
             key_id = ((query.get("key_id") or [""])[0] or "").strip() or None
-            data = usage.get_stats(conn, user_id=target_user_id, api_key_id=key_id)
+            data = usage.get_stats(conn, user_id=user["id"], api_key_id=key_id)
             self._send_json(HTTPStatus.OK, data)
 
         def _get_providers(self, conn: pymysql.connections.Connection) -> None:
             user = self._require_user(conn)
             if user is None:
                 return
-            snapshot = self.context.router.snapshot()
+            router = self.context.get_router(conn, user["id"])
+            snapshot = router.snapshot()
             snapshot["known_providers"] = [{"id": d.id, "name": d.name} for d in PROVIDER_DEFS]
             self._send_json(HTTPStatus.OK, snapshot)
 
-        # ---------- 厂商配置（管理员） ----------
+        # ---------- 厂商配置（每个用户独立配置，仅本人可见可用） ----------
 
         def _get_provider_configs(self, conn: pymysql.connections.Connection) -> None:
-            user = self._require_admin(conn)
+            user = self._require_user(conn)
             if user is None:
                 return
             self._send_json(
-                HTTPStatus.OK, {"providers": provider_configs.list_admin_configs(conn)}
+                HTTPStatus.OK, {"providers": provider_configs.list_configs(conn, user["id"])}
             )
 
-        def _reload_router(self, conn: pymysql.connections.Connection) -> None:
-            self.context.router = build_router(provider_configs.load_candidates(conn))
-
         def _put_provider_config(self, conn: pymysql.connections.Connection, provider_id: str) -> None:
-            user = self._require_admin(conn)
+            user = self._require_user(conn)
             if user is None:
                 return
             try:
@@ -461,22 +486,61 @@ def make_handler(app: AppContext) -> type[BaseHTTPRequestHandler]:
             except ProviderConfigError as exc:
                 self._send_json(exc.status, {"error": exc.message})
                 return
-            self._reload_router(conn)
+            router = self.context.reload_router(conn, user["id"])
             self._send_json(
-                HTTPStatus.OK, {"item": item, "provider_status": self.context.router.snapshot()}
+                HTTPStatus.OK, {"item": item, "provider_status": router.snapshot()}
             )
 
         def _delete_provider_config(self, conn: pymysql.connections.Connection, provider_id: str) -> None:
+            user = self._require_user(conn)
+            if user is None:
+                return
+            try:
+                provider_configs.delete_config(conn, provider_id, user)
+            except ProviderConfigError as exc:
+                self._send_json(exc.status, {"error": exc.message})
+                return
+            self.context.reload_router(conn, user["id"])
+            self._send_json(HTTPStatus.OK, {"ok": True})
+
+        # ---------- 管理员：用户管理 ----------
+
+        def _get_admin_users(self, conn: pymysql.connections.Connection) -> None:
+            user = self._require_admin(conn)
+            if user is None:
+                return
+            users = auth.list_users(conn)
+            self._send_json(HTTPStatus.OK, {"users": users, "total": len(users)})
+
+        def _put_user_disabled(self, conn: pymysql.connections.Connection, target_id_text: str) -> None:
             user = self._require_admin(conn)
             if user is None:
                 return
             try:
-                provider_configs.delete_config(conn, provider_id)
-            except ProviderConfigError as exc:
+                target_id = int(target_id_text)
+            except (TypeError, ValueError):
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "用户不存在"})
+                return
+            try:
+                data = self._read_json()
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            if "disabled" not in data:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "缺少 disabled 参数"})
+                return
+            disabled = data.get("disabled")
+            if not isinstance(disabled, bool):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "禁用状态必须是布尔值"})
+                return
+            try:
+                item = auth.set_user_disabled(
+                    conn, target_id, disabled, actor_id=user["id"]
+                )
+            except AuthError as exc:
                 self._send_json(exc.status, {"error": exc.message})
                 return
-            self._reload_router(conn)
-            self._send_json(HTTPStatus.OK, {"ok": True})
+            self._send_json(HTTPStatus.OK, {"item": item})
 
         # ---------- 统一 OpenAI 兼容接口 ----------
 
@@ -484,9 +548,10 @@ def make_handler(app: AppContext) -> type[BaseHTTPRequestHandler]:
             record = self._require_api_key(conn)
             if record is None:
                 return
+            router = self.context.get_router(conn, record["user_id"])
             self._send_json(
                 HTTPStatus.OK,
-                {"object": "list", "data": self.context.router.list_models()},
+                {"object": "list", "data": router.list_models()},
                 headers=CORS_HEADERS,
             )
 
@@ -494,6 +559,7 @@ def make_handler(app: AppContext) -> type[BaseHTTPRequestHandler]:
             record = self._require_api_key(conn)
             if record is None:
                 return
+            router = self.context.get_router(conn, record["user_id"])
 
             started = time.perf_counter()
             try:
@@ -526,7 +592,7 @@ def make_handler(app: AppContext) -> type[BaseHTTPRequestHandler]:
                 return
 
             try:
-                result = self.context.router.route(messages)
+                result = router.route(messages)
             except AllModelsExhaustedError as exc:  # noqa: PERF203
                 duration_ms = max(0, int(round((time.perf_counter() - started) * 1000)))
                 api_keys.touch_last_used(conn, record["id"])
@@ -637,16 +703,11 @@ def make_handler(app: AppContext) -> type[BaseHTTPRequestHandler]:
 def build_app() -> AppContext:
     """从环境变量 / .env 构建应用上下文，并确保 MySQL 数据库与表已初始化。
 
-    免费模型渠道配置从 MySQL `provider_configs` 表读取（管理员在后台页面配置），不再从 .env 读取。
+    每个用户的厂商配置从 MySQL `provider_configs` 表按用户隔离读取，再按需构建该用户专属的路由器。
     """
     load_dotenv()
     db_config = DatabaseConfig.from_env()
     db.init_db(db_config)
-    conn = db.connect(db_config)
-    try:
-        router = build_router(provider_configs.load_candidates(conn))
-    finally:
-        conn.close()
 
     static_env = (os.environ.get("AI_STATIC_DIR") or "").strip()
     static_dir = Path(static_env) if static_env else Path(__file__).resolve().parents[3] / "frontend" / "dist"
@@ -656,7 +717,6 @@ def build_app() -> AppContext:
         session_days = 7
     return AppContext(
         db_config=db_config,
-        router=router,
         session_days=session_days,
         static_dir=static_dir,
         cookie_secure=_is_truthy(os.environ.get("AI_COOKIE_SECURE")),
@@ -684,8 +744,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     print(f"AI 模型助手后端已启动：http://{args.host}:{args.port}")
-    served = server.RequestHandlerClass.context  # type: ignore[attr-defined]
-    print(f"已配置免费模型渠道数：{len(served.router.snapshot()['models'])}")
+    print("每个用户的 API Key、厂商配置、模型渠道与用量统计均按账户相互隔离。")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

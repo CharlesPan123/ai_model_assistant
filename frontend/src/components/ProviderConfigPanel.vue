@@ -108,7 +108,7 @@ async function save() {
   try {
     const data = await api.saveProviderConfig(editing.value.id, payload)
     editing.value = null
-    showNotice(`「${data.item.name}」配置已保存，路由已立即生效。`)
+    showNotice(`「${data.item.name}」配置已保存，当前账户的模型路由已立即生效。`)
     await load()
   } catch (err) {
     editError.value = err.message || '保存失败'
@@ -147,7 +147,7 @@ onMounted(load)
       <div>
         <h3>厂商 API Key 配置</h3>
         <p class="muted">
-          在页面中填写各免费模型厂商的 API Key、模型与免费截止时间，保存后立即生效，无需修改
+          为当前账户填写各免费模型厂商的 API Key、模型与免费截止时间，保存后立即生效，无需修改
           <code>.env</code> 或重启服务。
         </p>
       </div>
@@ -159,8 +159,8 @@ onMounted(load)
     <div class="info-banner">
       <strong>安全说明</strong>
       <span>
-        厂商 API Key 使用对称加密后保存到 MySQL，页面只展示末四位；未填写 API Key 或已停用的厂商会自动跳过。
-        优先级数字越小越靠前，多个模型按优先级依次尝试，失败或免费期已过时自动切换到下一个。
+        每个账户都是独立租户，厂商 API Key 配置仅自己可见可用；密钥使用对称加密后保存到 MySQL，页面只展示末四位。
+        未填写 API Key 或已停用的厂商会自动跳过。优先级数字越小越靠前，多个模型按优先级依次尝试，失败或免费期已过时自动切换到下一个。
       </span>
     </div>
 

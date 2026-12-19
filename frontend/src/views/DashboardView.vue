@@ -4,6 +4,7 @@ import ApiKeysPanel from '../components/ApiKeysPanel.vue'
 import StatsPanel from '../components/StatsPanel.vue'
 import ProvidersPanel from '../components/ProvidersPanel.vue'
 import ProviderConfigPanel from '../components/ProviderConfigPanel.vue'
+import AdminUsersPanel from '../components/AdminUsersPanel.vue'
 
 const props = defineProps({
   user: { type: Object, required: true },
@@ -13,14 +14,16 @@ defineEmits(['logout'])
 
 const activeTab = ref('keys')
 
+// 所有账户都是独立租户，管理员与其他角色拥有相同的业务功能；管理员额外拥有「用户管理」页面
 const tabs = computed(() => {
   const items = [
     { id: 'keys', label: 'API Key 管理' },
     { id: 'stats', label: '使用统计' },
     { id: 'providers', label: '模型渠道' },
+    { id: 'provider-config', label: '厂商 API Key 配置' },
   ]
   if (props.user.is_admin) {
-    items.push({ id: 'provider-config', label: '厂商 API Key 配置' })
+    items.push({ id: 'admin-users', label: '用户管理' })
   }
   return items
 })
@@ -73,9 +76,13 @@ const activeLabel = computed(
 
       <main class="content">
         <ApiKeysPanel v-if="activeTab === 'keys'" />
-        <StatsPanel v-else-if="activeTab === 'stats'" :is-admin="props.user.is_admin" />
-        <ProvidersPanel v-else-if="activeTab === 'providers'" :is-admin="props.user.is_admin" />
-        <ProviderConfigPanel v-else-if="activeTab === 'provider-config' && props.user.is_admin" />
+        <StatsPanel v-else-if="activeTab === 'stats'" />
+        <ProvidersPanel v-else-if="activeTab === 'providers'" />
+        <ProviderConfigPanel v-else-if="activeTab === 'provider-config'" />
+        <AdminUsersPanel
+          v-else-if="activeTab === 'admin-users' && props.user.is_admin"
+          :current-user-id="props.user.id"
+        />
       </main>
     </div>
   </div>

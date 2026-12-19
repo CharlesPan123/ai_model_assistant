@@ -4,9 +4,10 @@ Python 后端（MySQL + PyMySQL），提供：
 
 - 用户名 / 密码注册登录（PBKDF2 密码哈希 + HttpOnly 会话 Cookie）
 - 项目 API Key 管理（创建 / 列表 / 注销，明文仅创建时返回一次）
-- 厂商 API Key 配置（管理员在后台页面配置，密钥 Fernet 加密后保存到 MySQL，接口仅返回脱敏末四位）
-- 统一 OpenAI 兼容接口 `POST /v1/chat/completions`：按优先级顺序尝试已配置并启用的免费模型渠道，模型免费期已过或调用失败（限流 / 额度耗尽 / 密钥失效等）时自动切换到下一个，并携带完整上下文
-- 用量统计：按用户、按 API Key、按厂商 / 模型统计请求数、累计耗时、自动切换次数、Token 用量与最近调用记录（管理员可查看全部用户）
+- 厂商 API Key 配置（每个用户独立配置自己的厂商，密钥 Fernet 加密后保存到 MySQL，接口仅返回脱敏末四位）
+- 统一 OpenAI 兼容接口 `POST /v1/chat/completions`：按 API Key 所属用户的配置与优先级尝试免费模型渠道，模型免费期已过或调用失败（限流 / 额度耗尽 / 密钥失效等）时自动切换到下一个，并携带完整上下文
+- 用量统计：按 API Key、按厂商 / 模型统计当前用户自己的请求数、累计耗时、自动切换次数、Token 用量与最近调用记录
+- 全功能按用户（租户）隔离：管理员与其他角色权限完全一致，每个账户只能看到并使用自己的 API Key、厂商配置、模型路由、调用日志与统计
 - MySQL 存储：启动时自动建库建表（`ai_model_assistant`），所有表与字段均带中文注释
 
 ## 目录结构
@@ -78,23 +79,24 @@ python -m ai_model_assistant.server
 
 - 数据库名：`MYSQL_DATABASE`（默认 `ai_model_assistant`），字符集 `utf8mb4`，排序规则 `utf8mb4_unicode_ci`
 - 表结构文件：`src/ai_model_assistant/sql/schema.sql`，包含 5 张表：
-  - `users`：用户表
+  - `users`：用户表（含 `is_admin` 与 `disabled` 禁用登录标记；旧库启动时自动补列）
   - `sessions`：用户登录会话表
   - `api_keys`：项目 API Key 表
-  - `provider_configs`：模型厂商配置表（管理员在后台配置的厂商 API Key 密文、模型、免费截止时间、优先级等）
+  - `provider_configs`：模型厂商配置表（以 `(user_id, provider)` 为主键，保存每个用户自己的厂商 API Key 密文、模型、免费截止时间、优先级等）
   - `usage_logs`：API 调用用量日志表
 - 所有表与字段均有中文 `COMMENT`
 - 后端启动时 `db.init_db()` 会自动执行 `CREATE DATABASE IF NOT EXISTS` 与 `CREATE TABLE IF NOT EXISTS`（幂等），也可以运行 `python -m ai_model_assistant.db` 手动初始化
 - 所有时间字段均以 UTC 存储；API 返回时为 Unix 时间戳（秒）
 
-## 模型渠道配置（管理员在后台页面配置，不走 .env）
+## 模型渠道配置（每个用户在页面独立配置，不走 .env，按账户隔离）
 
-厂商 API Key 等配置保存在 MySQL `provider_configs` 表中，由管理员登录后台后在「厂商 API Key 配置」页面填写：
+厂商 API Key 等配置保存在 MySQL `provider_configs` 表中，每个用户（无论是否为管理员）均可登录后在「厂商 API Key 配置」页面填写自己的配置；配置仅本人可见可用，不会影响其他账户：
 
-- 读取：`GET /api/provider-configs`（管理员），返回全部 24 家厂商的配置信息，API Key 只返回 `has_key` 与末四位脱敏值
-- 保存：`PUT /api/provider-configs/<厂商>`（管理员），可提交 `api_key`、`models`、`free_until`、`base_url`、`priority`、`enabled`、`clear_api_key`；`api_key` 留空表示保持原密钥，`clear_api_key: true` 表示清除
-- 清除：`DELETE /api/provider-configs/<厂商>`（管理员）
-- 保存/清除后服务会立即从数据库重新加载候选模型并替换路由器，无需重启
+- 读取：`GET /api/provider-configs`，返回当前用户全部 24 家厂商的配置信息，API Key 只返回 `has_key` 与末四位脱敏值
+- 保存：`PUT /api/provider-configs/<厂商>`，可提交 `api_key`、`models`、`free_until`、`base_url`、`priority`、`enabled`、`clear_api_key`；`api_key` 留空表示保持原密钥，`clear_api_key: true` 表示清除
+- 清除：`DELETE /api/provider-configs/<厂商>`，只清除当前用户自己的配置
+- 保存/清除后服务会立即从数据库重新加载当前用户的候选模型并重建其专属路由器，无需重启；其他用户的路由状态不受影响
+- 旧库升级时 `db.init_db()` 会自动把原全局配置迁移到原修改人（`updated_by`）名下，并按 `(user_id, provider)` 调整主键
 
 安全说明：
 
@@ -198,20 +200,24 @@ docker compose -f docker-compose.yml -f docker-compose.with-mysql.yml up -d --bu
 | 方法 | 路径 | 权限 | 说明 |
 | --- | --- | --- | --- |
 | `GET` | `/api/health` | 公开 | 健康检查 |
-| `POST` | `/api/auth/register` | 公开 | `{"username","password"}`，注册并自动登录；**首个注册用户自动成为管理员** |
+| `POST` | `/api/auth/register` | 公开 | `{"username","password"}`，注册并自动登录；首个注册用户自动成为管理员（角色不影响功能隔离） |
 | `POST` | `/api/auth/login` | 公开 | 登录并写入 HttpOnly `session` Cookie |
 | `POST` | `/api/auth/logout` | 登录 | 退出登录 |
 | `GET` | `/api/auth/me` | 登录 | 当前登录用户 |
-| `GET` | `/api/keys` | 登录 | API Key 列表（普通用户仅自己，管理员可见全部） |
-| `POST` | `/api/keys` | 登录 | `{"name"}` 创建 API Key，响应中 `key` 为完整明文（仅此一次） |
-| `DELETE` | `/api/keys/<id>` | 登录 | 删除（软吊销）API Key，管理员可删任意，普通用户仅自己的 |
-| `GET` | `/api/stats` | 登录 | 用量统计；普通用户仅自己，管理员可加 `?scope=all` 查看全部用户；支持 `&key_id=<id>` |
-| `GET` | `/api/providers` | 登录 | 已加载的免费模型渠道及状态（可用 / 冷却中 / 免费期已过），附 `known_providers` |
-| `GET` | `/api/provider-configs` | 管理员 | 查看全部厂商配置（厂商 API Key 仅返回脱敏信息） |
-| `PUT` | `/api/provider-configs/<id>` | 管理员 | 保存厂商配置并立即重载路由 |
-| `DELETE` | `/api/provider-configs/<id>` | 管理员 | 清除厂商配置并立即重载路由 |
+| `GET` | `/api/keys` | 登录 | 仅返回当前用户自己的 API Key 列表 |
+| `POST` | `/api/keys` | 登录 | `{"name"}` 为当前用户创建 API Key，响应中 `key` 为完整明文（仅此一次） |
+| `DELETE` | `/api/keys/<id>` | 登录 | 删除（软吊销）自己的 API Key；不能删除他人 Key（管理员同样不可） |
+| `GET` | `/api/stats` | 登录 | 仅返回当前用户自己的用量统计；支持 `&key_id=<id>`（`scope` 参数不再生效，始终按用户隔离） |
+| `GET` | `/api/providers` | 登录 | 当前用户已加载的免费模型渠道及状态（可用 / 冷却中 / 免费期已过），附 `known_providers` |
+| `GET` | `/api/provider-configs` | 登录 | 查看当前用户自己的厂商配置（厂商 API Key 仅返回脱敏信息） |
+| `PUT` | `/api/provider-configs/<id>` | 登录 | 保存当前用户自己的厂商配置并立即重载其专属路由 |
+| `DELETE` | `/api/provider-configs/<id>` | 登录 | 清除当前用户自己的厂商配置并立即重载其专属路由 |
+| `GET` | `/api/admin/users` | 管理员 | 查看已注册用户列表与总数（`users`、`total`） |
+| `PUT` | `/api/admin/users/<id>/disabled` | 管理员 | `{"disabled": true/false}` 禁用 / 恢复指定账号登录；禁用后清理其会话并拒绝其 API Key 调用，不能禁用自己 |
 
 ### 统一调用接口（Bearer 项目 API Key 认证）
+
+`/v1/chat/completions` 与 `/v1/models` 均按 API Key 所属用户隔离：只使用该用户自己的厂商配置与路由状态。
 
 ```bash
 curl -X POST http://127.0.0.1:8000/v1/chat/completions \

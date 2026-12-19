@@ -3,10 +3,6 @@ import { onMounted, ref } from 'vue'
 import { api } from '../api.js'
 import { formatDateTime } from '../utils/format.js'
 
-const props = defineProps({
-  isAdmin: { type: Boolean, default: false },
-})
-
 const models = ref([])
 const total = ref(0)
 const available = ref(0)
@@ -64,12 +60,9 @@ onMounted(load)
 
     <div v-else-if="!models.length" class="empty-box">
       <h4>尚未配置任何免费模型渠道</h4>
-      <p v-if="props.isAdmin">
-        请点击左侧「<strong>厂商 API Key 配置</strong>」填写至少一个厂商的 API Key 并保存，配置会加密保存到数据库并立即生效，无需修改
+      <p>
+        请点击左侧「<strong>厂商 API Key 配置</strong>」填写至少一个厂商的 API Key 并保存，配置仅属于当前账户、加密保存并立即生效，无需修改
         <code>backend/.env</code> 或重启服务。当前支持以下免费厂商渠道：
-      </p>
-      <p v-else>
-        请联系管理员登录后台，在「<strong>厂商 API Key 配置</strong>」页面填写厂商 API Key 后即可使用。当前支持以下免费厂商渠道：
       </p>
       <div class="chip-list">
         <span v-for="provider in knownProviders" :key="provider.id" class="chip">
@@ -77,7 +70,7 @@ onMounted(load)
         </span>
       </div>
       <p class="muted">
-        管理员可在配置页面设置模型列表（支持 <code>模型名@免费截止时间</code>）、免费截止时间与优先级。
+        可在配置页面设置模型列表（支持 <code>模型名@免费截止时间</code>）、免费截止时间与优先级。
       </p>
     </div>
 

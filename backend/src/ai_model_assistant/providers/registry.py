@@ -1,7 +1,7 @@
 """免费模型渠道定义与配置解析。
 
-管理员在后台页面配置各厂商的 API Key、模型列表与免费截止时间（保存在 MySQL `provider_configs` 表），
-统一走 OpenAI 兼容协议。
+每个用户在页面独立配置自己的各厂商 API Key、模型列表与免费截止时间（保存在 MySQL `provider_configs` 表，
+按用户隔离），统一走 OpenAI 兼容协议。
 """
 
 from __future__ import annotations

@@ -7,6 +7,7 @@ CREATE TABLE IF NOT EXISTS users (
     username VARCHAR(32) NOT NULL COMMENT '用户名（唯一，不区分大小写）',
     password_hash VARCHAR(255) NOT NULL COMMENT '密码哈希（PBKDF2-HMAC-SHA256）',
     is_admin TINYINT(1) NOT NULL DEFAULT 0 COMMENT '是否管理员：1是 0否（首个注册用户自动成为管理员）',
+    disabled TINYINT(1) NOT NULL DEFAULT 0 COMMENT '是否禁用登录：1禁用 0正常（管理员可在用户管理页禁用账号登录）',
     created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间（UTC）',
     PRIMARY KEY (id),
     UNIQUE KEY uk_users_username (username)
@@ -66,9 +67,10 @@ CREATE TABLE IF NOT EXISTS usage_logs (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='API 调用用量日志表';
 
 CREATE TABLE IF NOT EXISTS provider_configs (
+    user_id BIGINT UNSIGNED NOT NULL COMMENT '所属用户ID（每个用户独立配置自己的厂商）',
     provider VARCHAR(32) NOT NULL COMMENT '模型厂商标识（zhipu/deepseek/siliconflow/dashscope/groq/openrouter/gemini）',
     api_key_cipher TEXT NULL COMMENT '厂商 API Key 密文（Fernet 对称加密，NULL 表示未配置）',
-    api_key_last4 VARCHAR(8) NOT NULL DEFAULT '' COMMENT '厂商 API Key 末四位（用于后台脱敏展示）',
+    api_key_last4 VARCHAR(8) NOT NULL DEFAULT '' COMMENT '厂商 API Key 末四位（用于页面脱敏展示）',
     base_url VARCHAR(255) NOT NULL DEFAULT '' COMMENT '自定义接口地址（为空时使用该厂商默认地址）',
     models VARCHAR(1000) NOT NULL DEFAULT '' COMMENT '模型配置（逗号分隔，支持 模型名@免费截止时间；为空时使用默认模型）',
     free_until VARCHAR(64) NOT NULL DEFAULT '' COMMENT '厂商级免费截止时间（ISO 8601，为空表示不限）',
@@ -77,7 +79,8 @@ CREATE TABLE IF NOT EXISTS provider_configs (
     updated_by BIGINT UNSIGNED NULL DEFAULT NULL COMMENT '最后修改人用户ID',
     created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间（UTC）',
     updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '最后修改时间（UTC）',
-    PRIMARY KEY (provider),
-    KEY idx_provider_configs_priority (priority),
+    PRIMARY KEY (user_id, provider),
+    KEY idx_provider_configs_user_priority (user_id, priority),
+    CONSTRAINT fk_provider_configs_owner FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE,
     CONSTRAINT fk_provider_configs_user FOREIGN KEY (updated_by) REFERENCES users (id) ON DELETE SET NULL
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='模型厂商配置表（管理员在后台配置各厂商免费模型 API Key 等信息）';
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='模型厂商配置表（每个用户独立配置自己的各厂商 API Key 等信息，用户之间相互隔离）';

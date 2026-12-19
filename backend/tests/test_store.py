@@ -54,6 +54,36 @@ def test_authenticate_and_sessions(mysql_conn) -> None:
     assert auth.get_user_by_session(mysql_conn, token) is None
 
 
+def test_disable_user_blocks_login_and_existing_sessions(mysql_conn) -> None:
+    admin = auth.register_user(mysql_conn, "alice", "secret123")
+    bob = auth.register_user(mysql_conn, "bob", "secret456")
+    token = auth.create_session(mysql_conn, bob["id"], days=7)
+    assert auth.get_user_by_session(mysql_conn, token)["username"] == "bob"
+
+    # 管理员不能禁用自己
+    with pytest.raises(AuthError) as exc_info:
+        auth.set_user_disabled(mysql_conn, admin["id"], True, actor_id=admin["id"])
+    assert exc_info.value.status == 400
+
+    disabled = auth.set_user_disabled(mysql_conn, bob["id"], True, actor_id=admin["id"])
+    assert disabled["disabled"] is True
+    # 禁用后已有会话立即失效、不能重新登录
+    assert auth.get_user_by_session(mysql_conn, token) is None
+    with pytest.raises(AuthError) as exc_info:
+        auth.authenticate_user(mysql_conn, "bob", "secret456")
+    assert exc_info.value.status == 403
+    assert "禁用" in exc_info.value.message
+
+    # 恢复登录后可以重新登录
+    enabled = auth.set_user_disabled(mysql_conn, bob["id"], False, actor_id=admin["id"])
+    assert enabled["disabled"] is False
+    assert auth.authenticate_user(mysql_conn, "bob", "secret456")["username"] == "bob"
+
+    with pytest.raises(AuthError) as exc_info:
+        auth.set_user_disabled(mysql_conn, 999999, True, actor_id=admin["id"])
+    assert exc_info.value.status == 404
+
+
 # ---------- API Key ----------
 
 
@@ -70,7 +100,7 @@ def test_api_key_lifecycle_and_permissions(mysql_conn) -> None:
     assert item["key"].endswith(raw_key[-4:])
 
     # 明文两次生成不应相同
-    _, raw_key2 = api_keys.create_key(mysql_conn, bob["id"], "bob-key")
+    bob_item, raw_key2 = api_keys.create_key(mysql_conn, bob["id"], "bob-key")
     assert raw_key2 != raw_key
 
     assert api_keys.verify_key(mysql_conn, raw_key)["user_id"] == admin["id"]
@@ -86,9 +116,15 @@ def test_api_key_lifecycle_and_permissions(mysql_conn) -> None:
         api_keys.revoke_key(mysql_conn, item["id"], bob)
     assert exc_info.value.status == 403
 
-    # 管理员可以删除任意 Key
+    # 管理员同样不能删除他人的 Key（所有账户按用户隔离）
+    with pytest.raises(ApiKeyError) as exc_info:
+        api_keys.revoke_key(mysql_conn, bob_item["id"], admin)
+    assert exc_info.value.status == 403
+
+    # 管理员只能删除自己的 Key
     api_keys.revoke_key(mysql_conn, item["id"], admin)
     assert api_keys.verify_key(mysql_conn, raw_key) is None
+    assert api_keys.verify_key(mysql_conn, raw_key2)["user_id"] == bob["id"]
     assert [k["name"] for k in api_keys.list_keys(mysql_conn)] == ["bob-key"]
 
     with pytest.raises(ApiKeyError) as exc_info:

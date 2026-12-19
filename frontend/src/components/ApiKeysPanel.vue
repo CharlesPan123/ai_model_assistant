@@ -96,7 +96,7 @@ onMounted(load)
     <div class="panel-head">
       <div>
         <h3>API Key 管理</h3>
-        <p class="muted">API Key 属于当前项目，用于调用统一入口 <code>POST /v1/chat/completions</code>。</p>
+        <p class="muted">API Key 属于当前账户，仅自己可见可用，用于调用统一入口 <code>POST /v1/chat/completions</code>。</p>
       </div>
       <button class="primary-btn" type="button" @click="openCreate">＋ 新建 API Key</button>
     </div>
@@ -104,7 +104,7 @@ onMounted(load)
     <div class="info-banner">
       <strong>说明</strong>
       <span>
-        API Key 由本项目统一签发；调用时后端会自动在已接入的免费模型渠道间切换，并保持完整对话上下文。
+        API Key 按账户相互隔离；调用时后端会自动在当前账户已接入的免费模型渠道间切换，并保持完整对话上下文。
         完整密钥仅在创建时显示一次，请妥善保存，勿泄露给他人。
       </span>
     </div>

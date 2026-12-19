@@ -8,7 +8,6 @@ import pytest
 from http.server import ThreadingHTTPServer
 
 from ai_model_assistant import auth, provider_configs
-from ai_model_assistant.model_router import ModelRouter
 from ai_model_assistant.provider_configs import ProviderConfigError
 from ai_model_assistant.server import AppContext, make_handler
 
@@ -43,14 +42,17 @@ def test_upsert_encrypts_key_and_masks_it(mysql_conn) -> None:
     assert "sk-test-secret-abcd" not in json.dumps(item, ensure_ascii=False)
 
     with mysql_conn.cursor() as cursor:
-        cursor.execute("SELECT * FROM provider_configs WHERE provider = 'zhipu'")
+        cursor.execute(
+            "SELECT * FROM provider_configs WHERE user_id = %s AND provider = 'zhipu'",
+            (admin["id"],),
+        )
         row = cursor.fetchone()
     assert row["api_key_cipher"] != "sk-test-secret-abcd"
     assert row["api_key_cipher"].startswith("gAAAA")
     assert row["api_key_last4"] == "abcd"
 
     # 读取配置列表：包含全部 24 个内置厂商，只有 zhipu 已配置
-    items = provider_configs.list_admin_configs(mysql_conn)
+    items = provider_configs.list_configs(mysql_conn, admin["id"])
     assert len(items) == 24
     by_id = {i["id"]: i for i in items}
     assert by_id["zhipu"]["has_key"] is True
@@ -59,7 +61,7 @@ def test_upsert_encrypts_key_and_masks_it(mysql_conn) -> None:
     assert by_id["groq"]["api_key_masked"] == ""
 
     # 路由候选从数据库配置解密加载
-    candidates = provider_configs.load_candidates(mysql_conn)
+    candidates = provider_configs.load_candidates(mysql_conn, admin["id"])
     assert [(c.provider, c.model, c.api_key) for c in candidates] == [
         ("zhipu", "glm-4-flash", "sk-test-secret-abcd"),
         ("zhipu", "glm-4-air", "sk-test-secret-abcd"),
@@ -81,7 +83,7 @@ def test_update_keeps_key_unless_cleared(mysql_conn) -> None:
     disabled = provider_configs.upsert_config(mysql_conn, "groq", admin, {"enabled": False})
     assert disabled["enabled"] is False
     assert disabled["has_key"] is True
-    assert provider_configs.load_candidates(mysql_conn) == []
+    assert provider_configs.load_candidates(mysql_conn, admin["id"]) == []
 
     # 传空字符串也不清除，只有 clear_api_key=true 才清除
     kept = provider_configs.upsert_config(mysql_conn, "groq", admin, {"api_key": "   "})
@@ -91,11 +93,51 @@ def test_update_keeps_key_unless_cleared(mysql_conn) -> None:
     assert cleared["api_key_masked"] == ""
 
     provider_configs.upsert_config(mysql_conn, "groq", admin, {"api_key": "new-key-1234"})
-    assert provider_configs.delete_config(mysql_conn, "groq") is None
+    assert provider_configs.delete_config(mysql_conn, "groq", admin) is None
     with mysql_conn.cursor() as cursor:
-        cursor.execute("SELECT COUNT(*) AS n FROM provider_configs WHERE provider = 'groq'")
+        cursor.execute(
+            "SELECT COUNT(*) AS n FROM provider_configs WHERE user_id = %s AND provider = 'groq'",
+            (admin["id"],),
+        )
         assert cursor.fetchone()["n"] == 0
-    assert provider_configs.get_admin_config(mysql_conn, "groq")["has_key"] is False
+    assert provider_configs.get_config(mysql_conn, "groq", admin["id"])["has_key"] is False
+
+
+def test_provider_configs_isolated_between_users(mysql_conn) -> None:
+    alice = auth.register_user(mysql_conn, "alice", "secret123")
+    bob = auth.register_user(mysql_conn, "bob", "secret456")
+
+    provider_configs.upsert_config(
+        mysql_conn,
+        "zhipu",
+        alice,
+        {"api_key": "alice-zhipu-1111", "models": "glm-4-flash", "priority": 1},
+    )
+    provider_configs.upsert_config(
+        mysql_conn,
+        "zhipu",
+        bob,
+        {"api_key": "bob-zhipu-2222", "models": "glm-4-air", "priority": 2},
+    )
+
+    alice_items = {i["id"]: i for i in provider_configs.list_configs(mysql_conn, alice["id"])}
+    bob_items = {i["id"]: i for i in provider_configs.list_configs(mysql_conn, bob["id"])}
+    assert alice_items["zhipu"]["api_key_masked"] == "••••1111"
+    assert alice_items["zhipu"]["models"] == "glm-4-flash"
+    assert bob_items["zhipu"]["api_key_masked"] == "••••2222"
+    assert bob_items["zhipu"]["models"] == "glm-4-air"
+
+    assert [(c.provider, c.model, c.api_key) for c in provider_configs.load_candidates(mysql_conn, alice["id"])] == [
+        ("zhipu", "glm-4-flash", "alice-zhipu-1111")
+    ]
+    assert [(c.provider, c.model, c.api_key) for c in provider_configs.load_candidates(mysql_conn, bob["id"])] == [
+        ("zhipu", "glm-4-air", "bob-zhipu-2222")
+    ]
+
+    # bob 删除自己的配置不影响 alice
+    provider_configs.delete_config(mysql_conn, "zhipu", bob)
+    assert provider_configs.load_candidates(mysql_conn, bob["id"]) == []
+    assert provider_configs.load_candidates(mysql_conn, alice["id"])[0].api_key == "alice-zhipu-1111"
 
 
 @pytest.mark.parametrize(
@@ -137,7 +179,7 @@ def test_upsert_invalid_payload_keeps_previous_config(mysql_conn) -> None:
         provider_configs.upsert_config(
             mysql_conn, "zhipu", admin, {"models": "glm-4-flash@bad-date"}
         )
-    current = provider_configs.get_admin_config(mysql_conn, "zhipu")
+    current = provider_configs.get_config(mysql_conn, "zhipu", admin["id"])
     assert current["has_key"] is True
     assert current["api_key_masked"] == "••••1111"
     assert current["models"] == "glm-4-flash"
@@ -175,7 +217,7 @@ class HttpClient:
 
 @pytest.fixture()
 def config_server(mysql_config, mysql_conn):
-    app = AppContext(db_config=mysql_config, router=ModelRouter([]), static_dir=None)
+    app = AppContext(db_config=mysql_config, static_dir=None)
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(app))
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     thread.start()
@@ -188,8 +230,8 @@ def config_server(mysql_config, mysql_conn):
         thread.join(timeout=5)
 
 
-def test_provider_config_endpoints_admin_only_and_reload_router(config_server, mysql_conn) -> None:
-    base_url, app = config_server
+def test_provider_config_endpoints_per_user_isolation_and_reload_router(config_server, mysql_conn) -> None:
+    base_url, _ = config_server
     admin = HttpClient(base_url)
     bob = HttpClient(base_url)
     anonymous = HttpClient(base_url)
@@ -203,31 +245,47 @@ def test_provider_config_endpoints_admin_only_and_reload_router(config_server, m
     )
     assert status == 201 and payload["user"]["is_admin"] is False
 
-    # 普通用户无权读取或修改厂商配置
-    for method, path, body in [
-        ("GET", "/api/provider-configs", None),
-        ("PUT", "/api/provider-configs/zhipu", {"api_key": "zk"}),
-        ("DELETE", "/api/provider-configs/zhipu", None),
-    ]:
-        status, payload = bob.request(method, path, body)
-        assert status == 403, (method, path, status, payload)
-
-    # 管理员初始看到全部 24 个厂商，均未配置密钥
-    status, payload = admin.request("GET", "/api/provider-configs")
+    # 普通用户也可以读取并配置自己的厂商
+    status, payload = bob.request("GET", "/api/provider-configs")
     assert status == 200
     providers = {p["id"]: p for p in payload["providers"]}
     assert len(providers) == 24
     assert all(p["has_key"] is False for p in providers.values())
     assert providers["zhipu"]["name"] == "智谱 BigModel"
     assert providers["zhipu"]["default_models"] == ["glm-4-flash"]
-    assert providers["zhipu"]["has_key"] is False
-    # 特殊配置提醒随厂商定义一起返回，供后台配置页显著标记
+    # 特殊配置提醒随厂商定义一起返回
     assert "account_id" in providers["cloudflare"]["note"]
     assert "APIPassword" in providers["spark"]["note"]
     assert "100 次" in providers["moark"]["note"]
     assert "限时" in providers["tencent_tokenhub"]["note"]
 
-    # 保存智谱配置：密钥加密入库，只回传脱敏信息，路由立即加载该模型
+    # bob 保存智谱配置：密钥加密入库，只回传脱敏信息，bob 的专属路由立即加载该模型
+    status, payload = bob.request(
+        "PUT",
+        "/api/provider-configs/zhipu",
+        {
+            "api_key": "bob-zhipu-secret-4321",
+            "models": "glm-4-air",
+            "priority": 2,
+        },
+    )
+    assert status == 200
+    assert "bob-zhipu-secret-4321" not in json.dumps(payload, ensure_ascii=False)
+    assert payload["item"]["has_key"] is True
+    assert payload["item"]["api_key_masked"] == "••••4321"
+    assert payload["provider_status"]["total"] == 1
+    assert payload["provider_status"]["models"][0]["provider"] == "zhipu"
+    assert payload["provider_status"]["models"][0]["model"] == "glm-4-air"
+
+    # alice 看不到 bob 的配置
+    status, payload = admin.request("GET", "/api/provider-configs")
+    assert status == 200
+    providers = {p["id"]: p for p in payload["providers"]}
+    assert all(p["has_key"] is False for p in providers.values())
+    status, payload = admin.request("GET", "/api/providers")
+    assert status == 200 and payload["total"] == 0
+
+    # alice 保存自己的智谱配置：与 bob 的配置互不影响
     status, payload = admin.request(
         "PUT",
         "/api/provider-configs/zhipu",
@@ -244,35 +302,47 @@ def test_provider_config_endpoints_admin_only_and_reload_router(config_server, m
     assert item["api_key_masked"] == "••••1234"
     assert item["priority"] == 1
     assert payload["provider_status"]["total"] == 1
-    assert payload["provider_status"]["models"][0]["provider"] == "zhipu"
-    assert payload["provider_status"]["models"][0]["status"] == "available"
-    assert [(m["provider"], m["model"]) for m in app.router.snapshot()["models"]] == [
+    assert [(m["provider"], m["model"]) for m in payload["provider_status"]["models"]] == [
         ("zhipu", "glm-4-flash")
     ]
+    assert payload["provider_status"]["models"][0]["status"] == "available"
 
     with mysql_conn.cursor() as cursor:
-        cursor.execute("SELECT api_key_cipher FROM provider_configs WHERE provider = 'zhipu'")
-        cipher = cursor.fetchone()["api_key_cipher"]
-    assert cipher and cipher != "zhipu-secret-1234"
+        cursor.execute(
+            "SELECT user_id, provider, api_key_cipher FROM provider_configs "
+            "WHERE provider = 'zhipu' ORDER BY user_id"
+        )
+        rows = cursor.fetchall()
+    assert len(rows) == 2
+    ciphers = {row["user_id"]: row["api_key_cipher"] for row in rows}
+    assert len(ciphers) == 2
+    assert all(cipher and cipher.startswith("gAAAA") for cipher in ciphers.values())
+    assert "zhipu-secret-1234" not in ciphers.values()
+    assert "bob-zhipu-secret-4321" not in ciphers.values()
 
-    # 再配置 Groq，优先级高于智谱 → 路由按优先级排序
+    # 再给 alice 配置 Groq，优先级高于智谱 → alice 的路由按优先级排序
     status, payload = admin.request(
         "PUT",
         "/api/provider-configs/groq",
         {"api_key": "groq-secret-5678", "priority": 0, "models": "llama-free"},
     )
     assert status == 200
-    assert [m["provider"] for m in app.router.snapshot()["models"]] == ["groq", "zhipu"]
+    assert [m["provider"] for m in payload["provider_status"]["models"]] == ["groq", "zhipu"]
 
-    # 更新智谱（不传 api_key 保留原密钥）并调整优先级
+    # bob 的模型渠道仍然只有自己的智谱配置
+    status, payload = bob.request("GET", "/api/providers")
+    assert status == 200
+    assert payload["total"] == 1
+    assert [(m["provider"], m["model"]) for m in payload["models"]] == [("zhipu", "glm-4-air")]
+
+    # 更新 alice 智谱（不传 api_key 保留原密钥）并调整优先级；相同优先级按内置厂商顺序：智谱在 Groq 之前
     status, payload = admin.request(
         "PUT", "/api/provider-configs/zhipu", {"priority": 0, "enabled": True}
     )
     assert status == 200
     assert payload["item"]["has_key"] is True
     assert payload["item"]["api_key_masked"] == "••••1234"
-    # 相同优先级按内置厂商顺序：智谱在 Groq 之前
-    assert [m["provider"] for m in app.router.snapshot()["models"]] == ["zhipu", "groq"]
+    assert [m["provider"] for m in payload["provider_status"]["models"]] == ["zhipu", "groq"]
 
     # 非法更新时间返回 400 且不影响已保存配置
     status, payload = admin.request(
@@ -282,7 +352,7 @@ def test_provider_config_endpoints_admin_only_and_reload_router(config_server, m
     status, payload = admin.request("PUT", "/api/provider-configs/unknown", {"api_key": "x"})
     assert status == 404
 
-    # 管理员列表接口返回已配置的脱敏信息
+    # 各自列表接口只返回自己的脱敏信息
     status, payload = admin.request("GET", "/api/provider-configs")
     assert status == 200
     providers = {p["id"]: p for p in payload["providers"]}
@@ -292,16 +362,36 @@ def test_provider_config_endpoints_admin_only_and_reload_router(config_server, m
     assert providers["groq"]["has_key"] is True
     assert "zhipu-secret-1234" not in json.dumps(payload, ensure_ascii=False)
 
-    # 状态接口同步反映已加载模型
+    status, payload = bob.request("GET", "/api/provider-configs")
+    assert status == 200
+    providers = {p["id"]: p for p in payload["providers"]}
+    assert providers["zhipu"]["has_key"] is True
+    assert providers["zhipu"]["api_key_masked"] == "••••4321"
+    assert providers["zhipu"]["models"] == "glm-4-air"
+    assert providers["zhipu"]["updated_by_username"] == "bob"
+    assert providers["groq"]["has_key"] is False
+    assert "bob-zhipu-secret-4321" not in json.dumps(payload, ensure_ascii=False)
+
+    # 状态接口同步反映各自已加载模型
     status, payload = admin.request("GET", "/api/providers")
     assert status == 200
     assert payload["total"] == 2 and payload["available"] == 2
     assert len(payload["known_providers"]) == 24
 
-    # 清除智谱配置 → 路由立即移除该模型
+    # bob 清除自己的智谱配置 → 不影响 alice 的配置和路由
+    status, payload = bob.request("DELETE", "/api/provider-configs/zhipu")
+    assert status == 200 and payload["ok"] is True
+    status, payload = bob.request("GET", "/api/providers")
+    assert status == 200 and payload["total"] == 0
+    status, payload = admin.request("GET", "/api/providers")
+    assert status == 200
+    assert [m["provider"] for m in payload["models"]] == ["zhipu", "groq"]
+
+    # alice 清除智谱配置 → 自己的路由立即移除该模型
     status, payload = admin.request("DELETE", "/api/provider-configs/zhipu")
     assert status == 200 and payload["ok"] is True
-    assert [m["provider"] for m in app.router.snapshot()["models"]] == ["groq"]
+    status, payload = admin.request("GET", "/api/providers")
+    assert [m["provider"] for m in payload["models"]] == ["groq"]
     status, payload = admin.request("GET", "/api/provider-configs")
     providers = {p["id"]: p for p in payload["providers"]}
     assert providers["zhipu"]["has_key"] is False

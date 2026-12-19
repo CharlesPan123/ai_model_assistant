@@ -50,7 +50,7 @@ export const api = {
   createKey: (name) => request('/keys', { method: 'POST', body: { name } }),
   deleteKey: (id) => request(`/keys/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 
-  getStats: (scope = 'mine') => request(`/stats?scope=${encodeURIComponent(scope)}`),
+  getStats: () => request('/stats'),
   getProviders: () => request('/providers'),
 
   listProviderConfigs: () => request('/provider-configs'),
@@ -58,4 +58,11 @@ export const api = {
     request(`/provider-configs/${encodeURIComponent(providerId)}`, { method: 'PUT', body: payload }),
   deleteProviderConfig: (providerId) =>
     request(`/provider-configs/${encodeURIComponent(providerId)}`, { method: 'DELETE' }),
+
+  listUsers: () => request('/admin/users'),
+  setUserDisabled: (id, disabled) =>
+    request(`/admin/users/${encodeURIComponent(id)}/disabled`, {
+      method: 'PUT',
+      body: { disabled },
+    }),
 }

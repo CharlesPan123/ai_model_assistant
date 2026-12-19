@@ -8,11 +8,6 @@ import {
   formatPercent,
 } from '../utils/format.js'
 
-const props = defineProps({
-  isAdmin: { type: Boolean, default: false },
-})
-
-const scope = ref('mine')
 const loading = ref(true)
 const error = ref('')
 const stats = ref(null)
@@ -21,18 +16,12 @@ async function load() {
   loading.value = true
   error.value = ''
   try {
-    stats.value = await api.getStats(scope.value)
+    stats.value = await api.getStats()
   } catch (err) {
     error.value = err.message || '加载失败'
   } finally {
     loading.value = false
   }
-}
-
-function changeScope(next) {
-  if (scope.value === next) return
-  scope.value = next
-  load()
 }
 
 function providerLabel(item) {
@@ -48,13 +37,9 @@ onMounted(load)
     <div class="panel-head">
       <div>
         <h3>使用统计</h3>
-        <p class="muted">统计每个用户 / 每个 API Key 使用了哪个厂家的模型、调用耗时与自动切换情况。</p>
+        <p class="muted">统计当前账户每个 API Key 使用了哪个厂家的模型、调用耗时与自动切换情况（仅自己可见）。</p>
       </div>
       <div class="panel-actions">
-        <div v-if="props.isAdmin" class="segmented">
-          <button type="button" :class="{ active: scope === 'mine' }" @click="changeScope('mine')">我的用量</button>
-          <button type="button" :class="{ active: scope === 'all' }" @click="changeScope('all')">全部用户</button>
-        </div>
         <button class="ghost-btn" type="button" :disabled="loading" @click="load">
           {{ loading ? '刷新中…' : '刷新' }}
         </button>
@@ -164,35 +149,6 @@ onMounted(load)
           </tbody>
         </table>
       </div>
-
-      <template v-if="props.isAdmin">
-        <h4 class="section-title">按用户统计</h4>
-        <div class="table-wrap">
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th>用户</th>
-                <th>请求数</th>
-                <th>累计耗时</th>
-                <th>切换次数</th>
-                <th>总 Token</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-if="!stats.by_user.length">
-                <td colspan="5" class="empty-cell">暂无数据</td>
-              </tr>
-              <tr v-for="item in stats.by_user" :key="item.user_id">
-                <td class="strong-cell">{{ item.username }}</td>
-                <td>{{ formatNumber(item.requests) }}</td>
-                <td>{{ formatDuration(item.total_duration_ms) }}</td>
-                <td>{{ formatNumber(item.failover_count) }}</td>
-                <td>{{ formatNumber(item.total_tokens) }}</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-      </template>
 
       <h4 class="section-title">最近调用记录</h4>
       <div class="table-wrap">

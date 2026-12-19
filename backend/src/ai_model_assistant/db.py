@@ -64,6 +64,83 @@ def load_schema_statements() -> list[str]:
     return statements
 
 
+def _migrate_provider_configs(cursor) -> None:
+    """兼容旧库：把全局 provider_configs 迁移为按用户隔离的 (user_id, provider)。
+
+    旧数据归到原修改人（updated_by）；若修改人为空则归到最早注册的用户。
+    """
+    cursor.execute("SHOW COLUMNS FROM provider_configs LIKE 'user_id'")
+    if cursor.fetchone() is None:
+        cursor.execute(
+            "ALTER TABLE provider_configs ADD COLUMN user_id BIGINT UNSIGNED NULL "
+            "COMMENT '所属用户ID（每个用户独立配置自己的厂商）' FIRST"
+        )
+        cursor.execute("SELECT MIN(id) FROM users")
+        fallback_row = cursor.fetchone()
+        fallback_id = fallback_row[0] if fallback_row else None
+        cursor.execute(
+            "UPDATE provider_configs SET user_id = COALESCE(updated_by, %s)",
+            (fallback_id,),
+        )
+        cursor.execute("DELETE FROM provider_configs WHERE user_id IS NULL")
+        cursor.execute(
+            "ALTER TABLE provider_configs MODIFY COLUMN user_id BIGINT UNSIGNED NOT NULL "
+            "COMMENT '所属用户ID（每个用户独立配置自己的厂商）'"
+        )
+
+    cursor.execute(
+        """
+        SELECT COLUMN_NAME FROM information_schema.KEY_COLUMN_USAGE
+        WHERE TABLE_SCHEMA = DATABASE()
+          AND TABLE_NAME = 'provider_configs'
+          AND CONSTRAINT_NAME = 'PRIMARY'
+        ORDER BY ORDINAL_POSITION
+        """
+    )
+    pk_columns = [row[0] for row in cursor.fetchall()]
+    if pk_columns != ["user_id", "provider"]:
+        cursor.execute(
+            "ALTER TABLE provider_configs DROP PRIMARY KEY, ADD PRIMARY KEY (user_id, provider)"
+        )
+
+    cursor.execute(
+        """
+        SELECT COUNT(*) FROM information_schema.TABLE_CONSTRAINTS
+        WHERE CONSTRAINT_SCHEMA = DATABASE()
+          AND TABLE_NAME = 'provider_configs'
+          AND CONSTRAINT_NAME = 'fk_provider_configs_owner'
+        """
+    )
+    if cursor.fetchone()[0] == 0:
+        cursor.execute(
+            "ALTER TABLE provider_configs ADD CONSTRAINT fk_provider_configs_owner "
+            "FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE"
+        )
+
+    cursor.execute(
+        """
+        SELECT COUNT(*) FROM information_schema.STATISTICS
+        WHERE TABLE_SCHEMA = DATABASE()
+          AND TABLE_NAME = 'provider_configs'
+          AND INDEX_NAME = 'idx_provider_configs_user_priority'
+        """
+    )
+    if cursor.fetchone()[0] == 0:
+        cursor.execute(
+            "ALTER TABLE provider_configs ADD KEY idx_provider_configs_user_priority (user_id, priority)"
+        )
+
+
+def _migrate_users(cursor) -> None:
+    """兼容旧库：为用户表补充禁用登录标记字段。"""
+    cursor.execute("SHOW COLUMNS FROM users LIKE 'disabled'")
+    if cursor.fetchone() is None:
+        cursor.execute(
+            "ALTER TABLE users ADD COLUMN disabled TINYINT(1) NOT NULL DEFAULT 0 "
+            "COMMENT '是否禁用登录：1禁用 0正常（管理员可在用户管理页禁用账号登录）' AFTER is_admin"
+        )
+
+
 def init_db(config: DatabaseConfig | None = None) -> None:
     """创建数据库（如不存在）并初始化全部表结构（幂等）。"""
     cfg = config or DatabaseConfig.from_env()
@@ -87,6 +164,8 @@ def init_db(config: DatabaseConfig | None = None) -> None:
             statements = load_schema_statements()
             for statement in statements:
                 cursor.execute(statement)
+            _migrate_users(cursor)
+            _migrate_provider_configs(cursor)
     finally:
         connection.close()
 

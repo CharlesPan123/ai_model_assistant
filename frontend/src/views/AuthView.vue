@@ -119,7 +119,7 @@ async function handleSubmit() {
       </form>
 
       <p class="auth-hint">
-        {{ mode === 'register' ? '首个注册的用户会自动成为管理员，可查看全部用户的使用统计。' : '还没有账号？点击上方“注册”创建一个。' }}
+        {{ mode === 'register' ? '每个账户都是独立空间，API Key、厂商配置、模型渠道与用量统计仅自己可见可用。' : '还没有账号？点击上方“注册”创建一个。' }}
       </p>
     </div>
   </div>

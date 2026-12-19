@@ -28,6 +28,7 @@ def _user_dict(row: dict) -> dict:
         "id": row["id"],
         "username": row["username"],
         "is_admin": bool(row["is_admin"]),
+        "disabled": bool(row.get("disabled", 0)),
         "created_at": db_to_epoch(row["created_at"]),
     }
 
@@ -73,6 +74,8 @@ def authenticate_user(conn: pymysql.connections.Connection, username: str, passw
         row = cursor.fetchone()
     if row is None or not verify_password(password, row["password_hash"]):
         raise AuthError("用户名或密码错误", status=401)
+    if row.get("disabled"):
+        raise AuthError("账号已被禁用，请联系管理员", status=403)
     return _user_dict(row)
 
 
@@ -101,7 +104,7 @@ def get_user_by_session(
             """
             SELECT u.* FROM sessions s
             JOIN users u ON u.id = s.user_id
-            WHERE s.token_hash = %s AND s.expires_at > %s
+            WHERE s.token_hash = %s AND s.expires_at > %s AND u.disabled = 0
             """,
             (sha256_hex(token), epoch_to_db(current)),
         )
@@ -122,3 +125,32 @@ def list_users(conn: pymysql.connections.Connection) -> list[dict]:
         cursor.execute("SELECT * FROM users ORDER BY id")
         rows = cursor.fetchall()
     return [_user_dict(row) for row in rows]
+
+
+def set_user_disabled(
+    conn: pymysql.connections.Connection,
+    target_user_id: int,
+    disabled: bool,
+    *,
+    actor_id: int | None = None,
+) -> dict:
+    """启用 / 禁用指定用户登录；禁用时同时清理该用户的登录会话。"""
+    if not isinstance(disabled, bool):
+        raise AuthError("禁用状态必须是布尔值")
+    if actor_id is not None and target_user_id == actor_id and disabled:
+        raise AuthError("不能禁用当前登录的管理员账号")
+    with conn.cursor(DictCursor) as cursor:
+        cursor.execute("SELECT * FROM users WHERE id = %s", (target_user_id,))
+        row = cursor.fetchone()
+        if row is None:
+            raise AuthError("用户不存在", status=404)
+        cursor.execute(
+            "UPDATE users SET disabled = %s WHERE id = %s",
+            (1 if disabled else 0, target_user_id),
+        )
+        if disabled:
+            cursor.execute("DELETE FROM sessions WHERE user_id = %s", (target_user_id,))
+        conn.commit()
+        cursor.execute("SELECT * FROM users WHERE id = %s", (target_user_id,))
+        row = cursor.fetchone()
+    return _user_dict(row)

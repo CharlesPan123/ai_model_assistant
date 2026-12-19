@@ -45,6 +45,7 @@ class HttpClient:
 @pytest.fixture()
 def server_env(mysql_config, mysql_conn):
     received: list[tuple[str, list[ChatMessage]]] = []
+    state = {"fail_all": False}
 
     class FakeProvider(Provider):
         def __init__(self, candidate: ModelCandidate) -> None:
@@ -53,7 +54,7 @@ def server_env(mysql_config, mysql_conn):
 
         def complete(self, messages: list[ChatMessage]) -> ChatResult:
             received.append((self.candidate.key, [dict(m) for m in messages]))
-            if self.candidate.provider == "zhipu":
+            if state["fail_all"] or self.candidate.provider == "zhipu":
                 raise ProviderError("免费额度已用完", status=429, kind="quota")
             return ChatResult(
                 content=f"echo[{self.candidate.model}]: {messages[-1]['content']}",
@@ -64,32 +65,25 @@ def server_env(mysql_config, mysql_conn):
                 total_tokens=12,
             )
 
-    zhipu = ModelCandidate(
-        provider="zhipu",
-        provider_name="智谱 BigModel",
-        model="glm-4-flash",
-        base_url="http://fake.test/v1",
-        api_key="k1",
-    )
-    groq = ModelCandidate(
-        provider="groq",
-        provider_name="Groq",
-        model="llama-free",
-        base_url="http://fake.test/v1",
-        api_key="k2",
-    )
-    router = ModelRouter([zhipu, groq], provider_factory=FakeProvider, exhausted_cooldown=1800)
-    app = AppContext(db_config=mysql_config, router=router, static_dir=None)
+    def make_router(candidates: list[ModelCandidate]) -> ModelRouter:
+        return ModelRouter(candidates, provider_factory=FakeProvider, exhausted_cooldown=1800)
+
+    app = AppContext(db_config=mysql_config, router_factory=make_router, static_dir=None)
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(app))
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     thread.start()
     base_url = f"http://127.0.0.1:{httpd.server_address[1]}"
     try:
-        yield base_url, router, received
+        yield base_url, state, received
     finally:
         httpd.shutdown()
         httpd.server_close()
         thread.join(timeout=5)
+
+
+def configure_provider(client: HttpClient, provider: str, payload: dict) -> None:
+    status, _, response = client.request("PUT", f"/api/provider-configs/{provider}", payload)
+    assert status == 200, response
 
 
 def test_health_and_auth_flow(server_env) -> None:
@@ -144,10 +138,12 @@ def test_health_and_auth_flow(server_env) -> None:
 
 
 def test_keys_chat_failover_context_and_stats(server_env) -> None:
-    base_url, router, received = server_env
+    base_url, state, received = server_env
     admin = HttpClient(base_url)
 
     admin.request("POST", "/api/auth/register", {"username": "alice", "password": "secret123"})
+    configure_provider(admin, "zhipu", {"api_key": "k1", "models": "glm-4-flash"})
+    configure_provider(admin, "groq", {"api_key": "k2", "models": "llama-free"})
 
     status, _, payload = admin.request("POST", "/api/keys", {"name": "客服机器人"})
     assert status == 201
@@ -237,28 +233,53 @@ def test_keys_chat_failover_context_and_stats(server_env) -> None:
     assert stats["recent"][0]["key_name"] == "客服机器人"
     assert stats["by_user"][0]["username"] == "alice"
 
-    # 第二个用户（普通用户）：只能看自己的数据、不能看全部、不能删他人 Key
+    # 第二个用户（普通用户）：同样可以配置自己的厂商；只能看自己的数据、不能用管理员权限跨账户访问
     bob = HttpClient(base_url)
     status, _, payload = bob.request(
         "POST", "/api/auth/register", {"username": "bob", "password": "secret456"}
     )
     assert status == 201 and payload["user"]["is_admin"] is False
 
+    # scope=all 也不会泄露其他用户数据，只返回 bob 自己的统计
     status, _, payload = bob.request("GET", "/api/stats?scope=all")
-    assert status == 403
+    assert status == 200 and payload["totals"]["requests"] == 0
 
     status, _, stats_bob = bob.request("GET", "/api/stats")
     assert status == 200 and stats_bob["totals"]["requests"] == 0
 
-    status, _, payload = bob.request("DELETE", f"/api/keys/{key_id}")
-    assert status == 403
-
+    # bob 看不到 alice 的厂商配置、模型渠道和 API Key
+    status, _, payload = bob.request("GET", "/api/provider-configs")
+    assert status == 200
+    assert all(p["has_key"] is False for p in payload["providers"])
+    status, _, payload = bob.request("GET", "/api/providers")
+    assert status == 200 and payload["total"] == 0
     status, _, keys_bob = bob.request("GET", "/api/keys")
     assert status == 200 and keys_bob["keys"] == []
 
-    # 管理员可以看到全部用户的统计和 Key
-    status, _, stats_all = admin.request("GET", "/api/stats?scope=all")
-    assert status == 200 and stats_all["totals"]["requests"] == 3
+    # bob 可以添加自己的厂商，且不影响 alice
+    configure_provider(bob, "zhipu", {"api_key": "bob-key-9999", "models": "glm-4-air"})
+    status, _, payload = bob.request("GET", "/api/providers")
+    assert status == 200 and payload["total"] == 1
+    assert [(m["provider"], m["model"]) for m in payload["models"]] == [("zhipu", "glm-4-air")]
+    status, _, payload = admin.request("GET", "/api/providers")
+    assert status == 200 and payload["total"] == 2
+    assert [(m["provider"], m["model"]) for m in payload["models"]] == [
+        ("zhipu", "glm-4-flash"),
+        ("groq", "llama-free"),
+    ]
+
+    # bob 创建自己的 Key；alice（管理员）也看不到、删不掉 bob 的数据
+    status, _, bob_key_payload = bob.request("POST", "/api/keys", {"name": "bob-key"})
+    assert status == 201
+    bob_key_id = bob_key_payload["item"]["id"]
+    status, _, payload = admin.request("GET", "/api/keys")
+    assert status == 200 and [k["id"] for k in payload["keys"]] == [key_id]
+    status, _, payload = admin.request("DELETE", f"/api/keys/{bob_key_id}")
+    assert status == 403
+    status, _, payload = bob.request("DELETE", f"/api/keys/{key_id}")
+    assert status == 403
+    status, _, stats_admin_all = admin.request("GET", "/api/stats?scope=all")
+    assert status == 200 and stats_admin_all["totals"]["requests"] == 3
 
     status, _, payload = admin.request("DELETE", f"/api/keys/{key_id}")
     assert status == 200
@@ -268,24 +289,99 @@ def test_keys_chat_failover_context_and_stats(server_env) -> None:
     assert status == 401 and payload["error"]["code"] == "invalid_api_key"
 
 
+def test_admin_user_management_and_disable_login(server_env) -> None:
+    base_url, _, _ = server_env
+    admin = HttpClient(base_url)
+    bob = HttpClient(base_url)
+
+    status, _, payload = admin.request(
+        "POST", "/api/auth/register", {"username": "alice", "password": "secret123"}
+    )
+    assert status == 201 and payload["user"]["is_admin"] is True
+    status, _, payload = bob.request(
+        "POST", "/api/auth/register", {"username": "bob", "password": "secret456"}
+    )
+    assert status == 201 and payload["user"]["is_admin"] is False
+    bob_id = payload["user"]["id"]
+
+    # 普通用户不能访问用户管理接口
+    status, _, payload = bob.request("GET", "/api/admin/users")
+    assert status == 403
+    status, _, payload = bob.request(
+        "PUT", f"/api/admin/users/{bob_id}/disabled", {"disabled": True}
+    )
+    assert status == 403
+
+    # 管理员可以看到注册用户总数与列表
+    status, _, payload = admin.request("GET", "/api/admin/users")
+    assert status == 200 and payload["total"] == 2
+    assert [u["username"] for u in payload["users"]] == ["alice", "bob"]
+    assert all(u["disabled"] is False for u in payload["users"])
+
+    # bob 创建 API Key 并配置自己的渠道，禁用前可正常访问
+    status, _, key_payload = bob.request("POST", "/api/keys", {"name": "bob-key"})
+    assert status == 201
+    bob_headers = {"Authorization": f"Bearer {key_payload['key']}"}
+    configure_provider(bob, "zhipu", {"api_key": "bob-key", "models": "glm-4-air"})
+    status, _, _ = bob.request("GET", "/v1/models", headers=bob_headers)
+    assert status == 200
+
+    # 参数校验与自我保护
+    status, _, payload = admin.request(
+        "PUT", f"/api/admin/users/{bob_id}/disabled", {"disabled": "yes"}
+    )
+    assert status == 400
+    status, _, payload = admin.request(
+        "PUT", "/api/admin/users/1/disabled", {"disabled": True}
+    )
+    assert status == 400 and "不能禁用" in payload["error"]
+    status, _, payload = admin.request(
+        "PUT", "/api/admin/users/999999/disabled", {"disabled": True}
+    )
+    assert status == 404
+
+    # 管理员禁用 bob：登录失败、已有会话失效、API Key 调用也被拒绝
+    status, _, payload = admin.request(
+        "PUT", f"/api/admin/users/{bob_id}/disabled", {"disabled": True}
+    )
+    assert status == 200 and payload["item"]["disabled"] is True
+    status, _, payload = bob.request("GET", "/api/auth/me")
+    assert status == 401
+    status, _, payload = bob.request(
+        "POST", "/api/auth/login", {"username": "bob", "password": "secret456"}
+    )
+    assert status == 403 and "禁用" in payload["error"]
+    status, _, payload = bob.request("GET", "/v1/models", headers=bob_headers)
+    assert status == 401 and payload["error"]["code"] == "invalid_api_key"
+
+    status, _, payload = admin.request("GET", "/api/admin/users")
+    users = {u["id"]: u for u in payload["users"]}
+    assert users[bob_id]["disabled"] is True
+
+    # 恢复登录后 bob 可重新登录，API Key 也恢复可用
+    status, _, payload = admin.request(
+        "PUT", f"/api/admin/users/{bob_id}/disabled", {"disabled": False}
+    )
+    assert status == 200 and payload["item"]["disabled"] is False
+    status, _, payload = bob.request(
+        "POST", "/api/auth/login", {"username": "bob", "password": "secret456"}
+    )
+    assert status == 200 and payload["user"]["username"] == "bob"
+    status, _, _ = bob.request("GET", "/v1/models", headers=bob_headers)
+    assert status == 200
+
+
 def test_all_models_unavailable_returns_503_and_logs(server_env) -> None:
-    base_url, router, _ = server_env
+    base_url, state, _ = server_env
     admin = HttpClient(base_url)
     admin.request("POST", "/api/auth/register", {"username": "alice", "password": "secret123"})
+    configure_provider(admin, "zhipu", {"api_key": "k1", "models": "glm-4-flash"})
+    configure_provider(admin, "groq", {"api_key": "k2", "models": "llama-free"})
     _, _, payload = admin.request("POST", "/api/keys", {"name": "k1"})
     headers = {"Authorization": f"Bearer {payload['key']}"}
 
     # 让两个渠道都失败
-    from ai_model_assistant.providers.base import ProviderError
-
-    def always_fail(candidate):
-        class Failing(Provider):
-            def complete(self, messages):
-                raise ProviderError("额度用完", status=429, kind="quota")
-
-        return Failing(base_url=candidate.base_url, api_key=candidate.api_key, model=candidate.model)
-
-    router._factory = always_fail  # noqa: SLF001
+    state["fail_all"] = True
 
     status, _, payload = admin.request(
         "POST", "/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}]}, headers

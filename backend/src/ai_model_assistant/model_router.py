@@ -187,11 +187,12 @@ class ModelRouter:
 
         if not self._candidates:
             raise AllModelsExhaustedError(
-                "尚未配置任何可用的免费模型渠道，请管理员登录后台在「厂商 API Key 配置」中填写厂商 API Key",
+                "尚未配置任何可用的免费模型渠道，请登录后在「厂商 API Key 配置」中填写你自己的厂商 API Key",
                 attempts,
             )
         raise AllModelsExhaustedError(
-            "所有已接入的免费模型当前均不可用或免费额度已耗尽，请稍后重试或联系管理员", attempts
+            "所有已接入的免费模型当前均不可用或免费额度已耗尽，请稍后重试或检查你自己的模型渠道配置",
+            attempts,
         )
 
     # ---------- 查询 ----------

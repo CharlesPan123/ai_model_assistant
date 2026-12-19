@@ -1,6 +1,7 @@
-"""模型厂商配置（MySQL）：管理员在后台页面配置各厂商 API Key、模型、免费截止时间与优先级。
+"""模型厂商配置（MySQL）：每个用户在页面中独立配置自己的各厂商 API Key、模型、免费截止时间与优先级。
 
-厂商 API Key 使用 Fernet 加密后存入 `provider_configs.api_key_cipher`，后台接口只返回脱敏信息，
+每个用户相当于独立租户，`provider_configs` 以 `(user_id, provider)` 为主键，配置仅本人可见可用。
+厂商 API Key 使用 Fernet 加密后存入 `provider_configs.api_key_cipher`，接口只返回脱敏信息，
 完整密钥永远不会再下发给前端。
 """
 
@@ -38,14 +39,16 @@ def _mask(last4: str) -> str:
     return f"••••{last4}" if last4 else ""
 
 
-def _fetch_rows(conn: pymysql.connections.Connection) -> dict[str, dict]:
+def _fetch_rows(conn: pymysql.connections.Connection, user_id: int) -> dict[str, dict]:
     with conn.cursor() as cursor:
         cursor.execute(
             """
             SELECT pc.*, u.username AS updated_by_username
             FROM provider_configs pc
             LEFT JOIN users u ON u.id = pc.updated_by
-            """
+            WHERE pc.user_id = %s
+            """,
+            (user_id,),
         )
         rows = cursor.fetchall()
     return {row["provider"]: row for row in rows}
@@ -80,17 +83,17 @@ def _item_from_row(definition, row: dict | None) -> dict:
     }
 
 
-def list_admin_configs(conn: pymysql.connections.Connection) -> list[dict]:
-    """返回所有内置厂商的配置（含未配置的），API Key 仅返回脱敏信息。"""
-    rows = _fetch_rows(conn)
+def list_configs(conn: pymysql.connections.Connection, user_id: int) -> list[dict]:
+    """返回当前用户所有内置厂商的配置（含未配置的），API Key 仅返回脱敏信息。"""
+    rows = _fetch_rows(conn, user_id)
     return [_item_from_row(definition, rows.get(definition.id)) for definition in PROVIDER_DEFS]
 
 
-def get_admin_config(conn: pymysql.connections.Connection, provider_id: str) -> dict:
+def get_config(conn: pymysql.connections.Connection, provider_id: str, user_id: int) -> dict:
     definition = get_provider_def(provider_id)
     if definition is None:
         raise ProviderConfigError("未知的模型厂商", status=404)
-    rows = _fetch_rows(conn)
+    rows = _fetch_rows(conn, user_id)
     return _item_from_row(definition, rows.get(definition.id))
 
 
@@ -119,7 +122,8 @@ def upsert_config(
         raise ProviderConfigError("请求体必须是 JSON 对象")
 
     provider = definition.id
-    current = _fetch_rows(conn).get(provider, {})
+    user_id = actor["id"]
+    current = _fetch_rows(conn, user_id).get(provider, {})
 
     cipher = current.get("api_key_cipher") or None
     last4 = current.get("api_key_last4") or ""
@@ -207,9 +211,9 @@ def upsert_config(
         cursor.execute(
             """
             INSERT INTO provider_configs (
-                provider, api_key_cipher, api_key_last4, base_url, models, free_until,
+                user_id, provider, api_key_cipher, api_key_last4, base_url, models, free_until,
                 enabled, priority, updated_by, created_at, updated_at
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             ON DUPLICATE KEY UPDATE
                 api_key_cipher = VALUES(api_key_cipher),
                 api_key_last4 = VALUES(api_key_last4),
@@ -222,6 +226,7 @@ def upsert_config(
                 updated_at = VALUES(updated_at)
             """,
             (
+                user_id,
                 provider,
                 cipher,
                 last4 if last4 else "",
@@ -236,21 +241,24 @@ def upsert_config(
             ),
         )
     conn.commit()
-    return get_admin_config(conn, provider)
+    return get_config(conn, provider, user_id)
 
 
-def delete_config(conn: pymysql.connections.Connection, provider_id: str) -> None:
+def delete_config(conn: pymysql.connections.Connection, provider_id: str, actor: dict) -> None:
     definition = get_provider_def(provider_id)
     if definition is None:
         raise ProviderConfigError("未知的模型厂商", status=404)
     with conn.cursor() as cursor:
-        cursor.execute("DELETE FROM provider_configs WHERE provider = %s", (definition.id,))
+        cursor.execute(
+            "DELETE FROM provider_configs WHERE user_id = %s AND provider = %s",
+            (actor["id"], definition.id),
+        )
     conn.commit()
 
 
-def load_candidates(conn: pymysql.connections.Connection) -> list[ModelCandidate]:
-    """读取数据库中的厂商配置并构造按优先级排序的模型候选列表（供路由器使用）。"""
-    rows = _fetch_rows(conn)
+def load_candidates(conn: pymysql.connections.Connection, user_id: int) -> list[ModelCandidate]:
+    """读取当前用户的厂商配置并构造按优先级排序的模型候选列表（供该用户专属路由器使用）。"""
+    rows = _fetch_rows(conn, user_id)
     configs: dict[str, dict] = {}
     for provider, row in rows.items():
         api_key = ""
