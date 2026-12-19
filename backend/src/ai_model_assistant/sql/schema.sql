@@ -85,3 +85,11 @@ CREATE TABLE IF NOT EXISTS provider_configs (
     CONSTRAINT fk_provider_configs_owner FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE,
     CONSTRAINT fk_provider_configs_user FOREIGN KEY (updated_by) REFERENCES users (id) ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='模型厂商配置表（每个用户独立配置自己的各厂商 API Key 等信息，用户之间相互隔离）';
+
+CREATE TABLE IF NOT EXISTS claim_tasks (
+    user_id BIGINT UNSIGNED NOT NULL COMMENT '所属用户ID（每个用户独立记录领取状态）',
+    task_id VARCHAR(64) NOT NULL COMMENT '领取任务标识（modelscope_daily/siliconflow_voucher/spark_tokens/sealion_key）',
+    last_claimed_at DATETIME NOT NULL COMMENT '上次标记已领取的时间（UTC，由用户手动打勾时写入）',
+    PRIMARY KEY (user_id, task_id),
+    CONSTRAINT fk_claim_tasks_user FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='免费额度领取任务清单（半自动提醒，每个用户独立记录上次领取时间）';

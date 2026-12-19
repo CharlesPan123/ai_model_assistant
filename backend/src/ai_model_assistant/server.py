@@ -13,6 +13,8 @@
 - DELETE /api/keys/<id>     删除（吊销）自己的 API Key
 - GET  /api/stats           当前用户用量统计
 - GET  /api/providers       当前用户免费模型渠道及可用状态
+- GET  /api/claim-tasks     当前用户免费额度领取任务清单（半自动提醒）
+- POST /api/claim-tasks/<任务>/claim  手动标记某任务已领取（幂等）
 - GET  /api/provider-configs          查看自己各厂商配置（API Key 仅脱敏展示）
 - POST /api/provider-configs/<厂商>/fetch-models  从厂商 /models 接口拉取模型列表（仅 OpenRouter 自动分级）
 - PUT  /api/provider-configs/<厂商>   保存自己的厂商 API Key / 模型 / 免费截止时间 / 优先级
@@ -44,11 +46,12 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 import pymysql
 
-from . import __version__, api_keys, auth, db, provider_configs, usage
+from . import __version__, api_keys, auth, claim_store, claim_tasks, db, provider_configs, usage
 from .api_keys import ApiKeyError
 from .auth import AuthError
 from .config import DatabaseConfig, load_dotenv
 from .model_router import AllModelsExhaustedError, ModelRouter, build_router
+from .claim_store import ClaimStoreError
 from .provider_configs import ProviderConfigError
 from .providers.registry import (
     PROVIDER_DEFS,
@@ -69,6 +72,7 @@ class AppContext:
     db_config: DatabaseConfig
     router_factory: Callable[[list[ModelCandidate]], ModelRouter] = build_router
     models_fetcher: Callable[[str, str, str], list[dict]] = fetch_models
+    clock: Callable[[], float] = time.time
     session_days: int = 7
     static_dir: Path | None = None
     cookie_secure: bool = False
@@ -312,6 +316,9 @@ def make_handler(app: AppContext) -> type[BaseHTTPRequestHandler]:
                 if path == "/api/providers":
                     self._get_providers(conn)
                     return
+                if path == "/api/claim-tasks":
+                    self._get_claim_tasks(conn)
+                    return
                 if path == "/api/provider-configs":
                     self._get_provider_configs(conn)
                     return
@@ -343,6 +350,10 @@ def make_handler(app: AppContext) -> type[BaseHTTPRequestHandler]:
                 if path.startswith("/api/provider-configs/") and path.endswith("/fetch-models"):
                     provider_id = unquote(path[len("/api/provider-configs/") : -len("/fetch-models")])
                     self._post_fetch_models(conn, provider_id)
+                    return
+                if path.startswith("/api/claim-tasks/") and path.endswith("/claim"):
+                    task_id = unquote(path[len("/api/claim-tasks/") : -len("/claim")])
+                    self._post_claim_task(conn, task_id)
                     return
                 if path == "/v1/chat/completions":
                     self._post_chat(conn)
@@ -474,6 +485,33 @@ def make_handler(app: AppContext) -> type[BaseHTTPRequestHandler]:
             snapshot = router.snapshot()
             snapshot["known_providers"] = [{"id": d.id, "name": d.name} for d in PROVIDER_DEFS]
             self._send_json(HTTPStatus.OK, snapshot)
+
+        # ---------- 免费额度领取任务清单（半自动提醒） ----------
+
+        def _get_claim_tasks(self, conn: pymysql.connections.Connection) -> None:
+            user = self._require_user(conn)
+            if user is None:
+                return
+            claims = claim_store.get_claims(conn, user["id"])
+            statuses = claim_tasks.list_task_statuses(claims, self.context.clock())
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "tasks": statuses,
+                    "pending": sum(1 for item in statuses if not item["done"]),
+                },
+            )
+
+        def _post_claim_task(self, conn: pymysql.connections.Connection, task_id: str) -> None:
+            user = self._require_user(conn)
+            if user is None:
+                return
+            try:
+                claimed_at = claim_store.mark_claimed(conn, user["id"], task_id, self.context.clock())
+            except ClaimStoreError as exc:
+                self._send_json(exc.status, {"error": exc.message})
+                return
+            self._send_json(HTTPStatus.OK, {"id": task_id, "last_claimed_at": claimed_at})
 
         # ---------- 厂商配置（每个用户独立配置，仅本人可见可用） ----------
 

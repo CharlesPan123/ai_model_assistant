@@ -980,6 +980,75 @@ code {
   background: #f3f4f6;
 }
 
+/* ---------- 免费额度领取清单 ---------- */
+.claim-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(340px, 1fr));
+  gap: 14px;
+}
+
+.claim-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 16px;
+  background: #fff;
+  border: 1px solid var(--border, #e2e8f0);
+  border-left: 3px solid #f59e0b;
+  border-radius: 10px;
+}
+
+.claim-card.done {
+  border-left-color: #22c55e;
+  background: #f8fafc;
+}
+
+.claim-card-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.claim-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.claim-steps {
+  margin: 0;
+  color: #374151;
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.claim-note {
+  margin: 0;
+  padding: 8px 10px;
+  color: #92400e;
+  font-size: 12px;
+  line-height: 1.6;
+  background: #fffbeb;
+  border-radius: 6px;
+}
+
+.claim-card-foot {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  margin-top: auto;
+  font-size: 12px;
+}
+
+.claim-footnote {
+  margin-top: 16px;
+  font-size: 12px;
+  line-height: 1.6;
+}
+
 /* ---------- 响应式 ---------- */
 
 @media (max-width: 900px) {

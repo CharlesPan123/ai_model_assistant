@@ -53,6 +53,10 @@ export const api = {
   getStats: () => request('/stats'),
   getProviders: () => request('/providers'),
 
+  listClaimTasks: () => request('/claim-tasks'),
+  claimTask: (taskId) =>
+    request(`/claim-tasks/${encodeURIComponent(taskId)}/claim`, { method: 'POST' }),
+
   listProviderConfigs: () => request('/provider-configs'),
   // 从厂商 /models 接口拉取模型列表；api_key 留空时后端复用已保存的密钥
   fetchProviderModels: (providerId, payload) =>
