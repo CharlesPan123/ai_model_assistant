@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pymysql
 
-from .claim_tasks import get_task
+from .claim_tasks import CLAIM_MODE_AUTO, get_task
 from .db import db_to_epoch, epoch_to_db
 
 
@@ -33,6 +33,8 @@ def mark_claimed(
     task = get_task(task_id)
     if task is None:
         raise ClaimStoreError("未知的领取任务", status=404)
+    if task.claim_mode == CLAIM_MODE_AUTO:
+        raise ClaimStoreError("该额度自动发放，无需打勾", status=400)
     with conn.cursor() as cursor:
         cursor.execute(
             """

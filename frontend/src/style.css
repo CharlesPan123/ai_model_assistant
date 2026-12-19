@@ -1070,6 +1070,33 @@ code {
   line-height: 1.6;
 }
 
+/* 自动领取分组：蓝色标识与手动任务（橙色）区分 */
+.badge-purple {
+  color: #6b21a8;
+  background: #f3e8ff;
+}
+
+.claim-group-title {
+  margin: 18px 0 10px;
+  font-size: 14px;
+  font-weight: 600;
+  color: #1f2937;
+}
+
+.claim-group-title .muted {
+  font-size: 12px;
+  font-weight: 400;
+}
+
+.auto-card {
+  border-left-color: #3b82f6;
+}
+
+.auto-note {
+  color: #1e40af;
+  background: #eff6ff;
+}
+
 /* ---------- 响应式 ---------- */
 
 @media (max-width: 900px) {

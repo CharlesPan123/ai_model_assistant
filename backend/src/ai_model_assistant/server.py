@@ -498,7 +498,11 @@ def make_handler(app: AppContext) -> type[BaseHTTPRequestHandler]:
                 HTTPStatus.OK,
                 {
                     "tasks": statuses,
-                    "pending": sum(1 for item in statuses if not item["done"]),
+                    "pending": sum(
+                        1
+                        for item in statuses
+                        if item["claim_mode"] == "manual" and not item["done"]
+                    ),
                 },
             )
 
