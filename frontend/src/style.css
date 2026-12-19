@@ -114,6 +114,27 @@ code {
   background: #eff6ff;
 }
 
+.link-warning {
+  padding: 4px 8px;
+  color: #b45309;
+  font-size: 13px;
+  background: transparent;
+  border: none;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.link-warning:hover {
+  background: #fffbeb;
+}
+
+.link-primary:disabled,
+.link-warning:disabled,
+.link-danger:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
 .field {
   display: flex;
   flex-direction: column;

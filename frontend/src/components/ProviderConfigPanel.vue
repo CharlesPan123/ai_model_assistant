@@ -10,6 +10,7 @@ const notice = ref('')
 
 const editing = ref(null)
 const saving = ref(false)
+const togglingId = ref(null)
 const editError = ref('')
 
 // 自动拉取模型列表相关的状态
@@ -234,6 +235,23 @@ async function remove(item) {
   }
 }
 
+// 快捷启用/停用：只传 enabled，后端会保留密钥与其他配置，并立即重建该用户的路由
+async function toggleEnabled(item) {
+  if (togglingId.value) return
+  const next = !item.enabled
+  togglingId.value = item.id
+  error.value = ''
+  try {
+    await api.saveProviderConfig(item.id, { enabled: next })
+    showNotice(`「${item.name}」已${next ? '启用' : '停用'}，当前账户的模型路由已立即生效。`)
+    await load()
+  } catch (err) {
+    error.value = err.message || '操作失败'
+  } finally {
+    togglingId.value = null
+  }
+}
+
 function statusOf(item) {
   if (!item.has_key) return { label: '未配置', cls: 'badge-gray' }
   if (!item.enabled) return { label: '已停用', cls: 'badge-orange' }
@@ -352,6 +370,15 @@ onMounted(load)
             <td class="nowrap-cell">
               <button class="link-primary" type="button" @click="openEdit(item)">
                 {{ item.has_key || item.updated_at ? '编辑' : '配置' }}
+              </button>
+              <button
+                v-if="item.has_key || item.updated_at"
+                :class="item.enabled ? 'link-warning' : 'link-primary'"
+                type="button"
+                :disabled="togglingId === item.id"
+                @click="toggleEnabled(item)"
+              >
+                {{ togglingId === item.id ? '…' : item.enabled ? '停用' : '启用' }}
               </button>
               <button
                 v-if="item.has_key || item.updated_at"
