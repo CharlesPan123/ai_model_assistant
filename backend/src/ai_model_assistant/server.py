@@ -56,6 +56,7 @@ from .providers.registry import (
     ModelFetchError,
     fetch_models,
     get_provider_def,
+    supports_auto_billing,
 )
 
 MAX_BODY_BYTES = 1024 * 1024  # 1 MB
@@ -514,7 +515,7 @@ def make_handler(app: AppContext) -> type[BaseHTTPRequestHandler]:
                     "provider": definition.id,
                     "provider_name": definition.name,
                     "models": models,
-                    "auto_billing": definition.id == "openrouter",
+                    "auto_billing": supports_auto_billing(definition.id),
                 },
             )
 

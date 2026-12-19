@@ -218,6 +218,78 @@ def test_fetch_models_openrouter_auto_classifies_billing() -> None:
     assert items[2]["billing_type"] == "paid"
 
 
+@pytest.mark.parametrize(
+    "provider",
+    ["openrouter", "kilo", "gonka", "sambanova", "meganova"],
+)
+def test_fetch_models_pricing_object_providers_auto_classify(provider: str) -> None:
+    """同构厂商（pricing.prompt/completion 字符串）：0 标免费、非 0 标付费、-1 动态路由标付费。"""
+    body = json.dumps(
+        {
+            "data": [
+                {"id": "free-model", "pricing": {"prompt": "0", "completion": "0"}},
+                {"id": "manta:free", "pricing": {"prompt": "0.0000", "completion": "0.0000"}},
+                {"id": "paid-model", "pricing": {"prompt": "0.0000028", "completion": "0.0000088"}},
+                {"id": "dynamic-router", "pricing": {"prompt": "-1", "completion": "-1"}},
+                {"id": "no-pricing"},
+            ]
+        }
+    )
+    items = fetch_models(
+        "https://api.example.com/v1", "k", provider, fetcher=_fake_fetcher(body)
+    )
+    assert [item["billing_type"] for item in items] == [
+        "free",
+        "free",
+        "paid",
+        "paid",
+        "paid",
+    ]
+    assert all(item["auto"] is True for item in items)
+    assert all(item["billing_type"] in ("free", "paid") for item in items)
+
+
+def test_fetch_models_requesty_auto_classify() -> None:
+    """Requesty：顶层 input_price/output_price 为数字，两者皆 0 才免费。"""
+    body = json.dumps(
+        {
+            "data": [
+                {"id": "nvidia/nemotron-free", "input_price": 0, "output_price": 0},
+                {
+                    "id": "vertex/gemini",
+                    "input_price": 1.5e-06,
+                    "output_price": 7.5e-06,
+                    "pricing": [{"input_price": 1.5e-06, "output_price": 7.5e-06}],
+                },
+                {"id": "zero-input-only", "input_price": 0, "output_price": 0.00001},
+                {"id": "no-price"},
+            ]
+        }
+    )
+    items = fetch_models(
+        "https://router.requesty.ai/v1", "k", "requesty", fetcher=_fake_fetcher(body)
+    )
+    assert [item["billing_type"] for item in items] == ["free", "paid", "paid", "paid"]
+    assert all(item["auto"] is True for item in items)
+
+
+def test_fetch_models_auto_classify_is_conservative() -> None:
+    """未知字段、非数字价格、缺失字段一律保守标付费，绝不误标免费导致扣费。"""
+    body = json.dumps(
+        {
+            "data": [
+                {"id": "bad-price", "pricing": {"prompt": "abc", "completion": "0"}},
+                {"id": "partial", "pricing": {"prompt": "0"}},
+                {"id": "null-price", "pricing": {"prompt": None, "completion": "0"}},
+            ]
+        }
+    )
+    items = fetch_models(
+        "https://api.example.com/v1", "k", "openrouter", fetcher=_fake_fetcher(body)
+    )
+    assert all(item["billing_type"] == "paid" for item in items)
+
+
 def test_fetch_models_rejects_invalid_url() -> None:
     """非 http(s) 地址拒绝，防止误用 file:// 等协议。"""
     with pytest.raises(ModelFetchError, match="http"):

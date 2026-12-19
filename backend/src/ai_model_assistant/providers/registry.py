@@ -84,18 +84,55 @@ def _default_fetch_models_text(base_url: str, api_key: str, timeout: float) -> s
         raise ModelFetchError(f"无法连接厂商接口：{exc}") from exc
 
 
-def _openrouter_is_free(entry: dict) -> bool:
-    """OpenRouter：pricing 的 prompt 与 completion 均为 0 才判为免费。"""
-    pricing = entry.get("pricing") if isinstance(entry, dict) else None
+# 能从 /models 响应自动判定计费类型的厂商及其价格字段解析策略。
+# 取值来自真实接口响应核查（2026-12-19）；未列入的厂商一律返回 None（待用户手动确认）。
+_AUTO_BILLING_STRATEGIES: dict[str, str] = {
+    "openrouter": "pricing_object",
+    "kilo": "pricing_object",
+    "gonka": "pricing_object",
+    "sambanova": "pricing_object",
+    "meganova": "pricing_object",
+    "requesty": "requesty",
+}
+
+
+def _is_zero(value: object) -> bool:
+    """把价格字符串/数字解析为 0.0 才返回 True；非数字、None、负值（动态路由标记）一律 False。"""
+    try:
+        number = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return False
+    return number == 0.0
+
+
+def _pricing_object_is_free(entry: dict) -> bool:
+    """OpenRouter / Kilo / Gonka / SambaNova / MegaNova：pricing.prompt 与 completion 均为 0 才免费。"""
+    pricing = entry.get("pricing")
     if not isinstance(pricing, dict):
         return False
-    for field in ("prompt", "completion"):
-        try:
-            if float(pricing.get(field)) != 0.0:
-                return False
-        except (TypeError, ValueError):
-            return False
-    return True
+    return _is_zero(pricing.get("prompt")) and _is_zero(pricing.get("completion"))
+
+
+def _requesty_is_free(entry: dict) -> bool:
+    """Requesty：顶层 input_price 与 output_price（数字）均为 0 才免费。"""
+    return _is_zero(entry.get("input_price")) and _is_zero(entry.get("output_price"))
+
+
+def supports_auto_billing(provider: str) -> bool:
+    """该厂商是否能从 /models 接口自动识别计费类型。"""
+    return (provider or "").strip().lower() in _AUTO_BILLING_STRATEGIES
+
+
+def auto_billing_type(provider: str, entry: dict) -> str | None:
+    """返回自动识别的计费类型（free/paid）；厂商不支持或字段缺失时返回 None（待确认）。
+
+    保守原则：任何字段缺失、非数字、异常值都判定为 paid，绝不误标免费导致误扣费。
+    """
+    strategy = _AUTO_BILLING_STRATEGIES.get((provider or "").strip().lower())
+    if strategy is None or not isinstance(entry, dict):
+        return None
+    is_free = _pricing_object_is_free(entry) if strategy == "pricing_object" else _requesty_is_free(entry)
+    return BILLING_FREE if is_free else BILLING_PAID
 
 
 def fetch_models(
@@ -109,8 +146,8 @@ def fetch_models(
     """从厂商的 OpenAI 兼容 `/models` 接口拉取模型列表。
 
     返回每项含 `id`、`billing_type`（free/paid 或 None=待确认）、`billing_label`、
-    `auto`（是否自动识别）。仅 OpenRouter 能按 pricing 自动分级，其余厂商计费类型留空
-    由用户手动确认，避免把付费模型误标为免费导致误扣费。
+    `auto`（是否自动识别）。支持自动分级的厂商（见 `_AUTO_BILLING_STRATEGIES`）按真实价格字段
+    判定免费/付费，其余厂商计费类型留空由用户手动确认，避免误标免费导致误扣费。
     """
     url = str(base_url or "").strip().rstrip("/")
     if not url.startswith(("http://", "https://")):
@@ -133,7 +170,6 @@ def fetch_models(
     if not isinstance(data, dict) or not isinstance(data.get("data"), list):
         raise ModelFetchError("厂商接口返回格式无效：缺少 data 数组")
 
-    is_openrouter = (provider or "").strip().lower() == "openrouter"
     items: list[dict] = []
     seen: set[str] = set()
     for entry in data["data"]:
@@ -143,11 +179,8 @@ def fetch_models(
         if not model_id or model_id in seen:
             continue
         seen.add(model_id)
-        billing_type: str | None = None
-        auto = False
-        if is_openrouter:
-            auto = True
-            billing_type = BILLING_FREE if _openrouter_is_free(entry) else BILLING_PAID
+        billing_type = auto_billing_type(provider, entry)
+        auto = billing_type is not None
         items.append(
             {
                 "id": model_id,
