@@ -45,6 +45,7 @@ const billingBadgeClass = {
   free: 'badge-green',
   credit: 'badge-blue',
   paid: 'badge-orange',
+  none: 'badge-gray',
 }
 
 const configuredCount = computed(() => providers.value.filter((item) => item.has_key).length)
@@ -114,17 +115,20 @@ async function fetchModels() {
       api_key: form.api_key.trim(),
     })
     const alreadySelected = new Set(selectedModelIds())
+    // 默认计费类型：OpenRouter 用价格识别结果，其余厂商沿用该厂商已配置的计费类型，避免逐个手选
+    const defaultTier = form.billing_type || 'free'
     fetchedModels.value = (data.models || []).map((item) => ({
       ...item,
+      billing_type: item.billing_type || defaultTier,
       selected: alreadySelected.has(item.id),
     }))
     fetchedProvider.value = data.provider
     if (!fetchedModels.value.length) {
       fetchNotice.value = '该厂商接口返回了空模型列表，请检查接口地址与密钥。'
     } else if (data.auto_billing) {
-      fetchNotice.value = `已拉取 ${fetchedModels.value.length} 个模型，并根据 OpenRouter 价格自动标记免费 / 付费，请核对后勾选。`
+      fetchNotice.value = `已拉取 ${fetchedModels.value.length} 个模型，并按价格自动标记免费 / 付费，可直接修改；选「不使用」则跳过该模型。`
     } else {
-      fetchNotice.value = `已拉取 ${fetchedModels.value.length} 个模型；该厂商无法自动识别计费类型，请勾选后为每个模型手动选择。`
+      fetchNotice.value = `已拉取 ${fetchedModels.value.length} 个模型，已按厂商默认计费类型（${billingLabels[defaultTier] || defaultTier}）预选，可直接修改；选「不使用」则跳过该模型。`
     }
   } catch (err) {
     editError.value = err.message || '拉取模型失败'
@@ -134,8 +138,9 @@ async function fetchModels() {
 }
 
 // 根据勾选的模型与各自的计费类型重新生成 models 字符串，保留用户为单个模型设置的截止时间
+// billing_type 为 none 的模型视为「不使用」，即使勾选也不会写入
 function applyFetchedModels() {
-  const chosen = fetchedModels.value.filter((item) => item.selected)
+  const chosen = fetchedModels.value.filter((item) => item.selected && item.billing_type !== 'none')
   const existing = {}
   form.models
     .split(',')
@@ -149,14 +154,15 @@ function applyFetchedModels() {
   const parts = chosen.map((item) => {
     const until = existing[item.id] || ''
     const withUntil = until ? `${item.id}@${until}` : item.id
-    const tier = item.billing_type ? billingLabels[item.billing_type] : ''
+    const tier = billingLabels[item.billing_type]
     return tier ? `${withUntil}#${tier}` : withUntil
   })
   form.models = parts.join(', ')
+  const skipped = fetchedModels.value.filter((item) => item.selected && item.billing_type === 'none').length
   if (!chosen.length) {
-    fetchNotice.value = '尚未勾选任何模型，models 已清空。'
+    fetchNotice.value = '未填入任何模型（未勾选或都选了「不使用」），models 已清空。'
   } else {
-    fetchNotice.value = `已填入 ${chosen.length} 个模型到模型列表，保存后生效。`
+    fetchNotice.value = `已填入 ${chosen.length} 个模型到模型列表${skipped ? `，跳过 ${skipped} 个「不使用」的模型` : ''}，保存后生效。`
   }
 }
 
@@ -429,8 +435,8 @@ onMounted(load)
 
             <div v-if="fetchedModels.length" class="fetched-models">
               <div class="fetched-models-head">
-                <strong>拉取到的模型（勾选后点「填入模型列表」）</strong>
-                <span class="muted">{{ fetchedModels.filter((m) => m.selected).length }} / {{ fetchedModels.length }} 已选</span>
+                <strong>拉取到的模型（计费类型已预选，可修改并点「填入模型列表」）</strong>
+                <span class="muted">{{ fetchedModels.filter((m) => m.selected && m.billing_type !== 'none').length }} / {{ fetchedModels.length }} 将使用</span>
               </div>
               <div class="fetched-models-list">
                 <div v-for="item in fetchedModels" :key="item.id" class="fetched-model-row">
@@ -438,18 +444,17 @@ onMounted(load)
                     <input v-model="item.selected" type="checkbox" />
                   </label>
                   <code class="fetched-model-id" :title="item.id">{{ item.id }}</code>
-                  <span v-if="item.auto" class="badge" :class="billingBadgeClass[item.billing_type]">
-                    {{ item.billing_label }}（自动）
-                  </span>
+                  <span v-if="item.auto" class="fetched-auto-tag" title="根据接口返回的信息自动识别，可手动修改">自动</span>
                   <select
-                    v-else
                     v-model="item.billing_type"
                     class="fetched-tier-select"
+                    :class="billingBadgeClass[item.billing_type]"
                     :disabled="!item.selected"
                   >
                     <option value="free">免费模型</option>
                     <option value="credit">积分模型</option>
                     <option value="paid">付费模型</option>
+                    <option value="none">不使用</option>
                   </select>
                 </div>
               </div>

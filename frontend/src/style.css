@@ -955,8 +955,13 @@ code {
   overflow-wrap: normal;
 }
 
-.fetched-model-row .badge {
+.fetched-auto-tag {
   flex: 0 0 auto;
+  padding: 1px 5px;
+  color: #1d4ed8;
+  font-size: 11px;
+  background: #dbeafe;
+  border-radius: 4px;
   white-space: nowrap;
 }
 
@@ -967,6 +972,12 @@ code {
   font-size: 12px;
   border: 1px solid var(--border, #e2e8f0);
   border-radius: 6px;
+}
+
+/* 选「不使用」时把下拉框置灰，提示该模型会被跳过 */
+.fetched-tier-select.badge-gray {
+  color: #6b7280;
+  background: #f3f4f6;
 }
 
 /* ---------- 响应式 ---------- */
