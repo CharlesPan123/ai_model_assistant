@@ -1,10 +1,13 @@
+import json
 from datetime import datetime, timedelta, timezone
 
 import pytest
 
 from ai_model_assistant.providers.registry import (
     PROVIDER_DEFS,
+    ModelFetchError,
     build_candidates_from_configs,
+    fetch_models,
     get_provider_def,
     parse_free_until,
     parse_model_specs,
@@ -69,12 +72,13 @@ def test_parse_model_specs_supports_per_model_free_until() -> None:
         defaults=("ignored",),
         provider_free_until=provider_until,
     )
-    assert [model for model, _ in specs] == ["glm-4-flash", "glm-4-air"]
+    assert [spec[0] for spec in specs] == ["glm-4-flash", "glm-4-air"]
     assert specs[0][1] == datetime(2026, 6, 1, tzinfo=timezone(timedelta(hours=8))).timestamp()
     assert specs[1][1] == provider_until
+    assert all(spec[2] is None for spec in specs)
 
     default_specs = parse_model_specs(None, defaults=("m1", "m2"), provider_free_until=None)
-    assert default_specs == [("m1", None), ("m2", None)]
+    assert default_specs == [("m1", None, None), ("m2", None, None)]
 
     with pytest.raises(ValueError):
         parse_model_specs("glm-4-flash@bad-date", defaults=("m1",))
@@ -128,3 +132,122 @@ def test_build_candidates_same_priority_uses_default_provider_order() -> None:
 
 def test_build_candidates_empty_when_nothing_configured() -> None:
     assert build_candidates_from_configs({}) == []
+
+
+# ---------- 自动拉取模型列表（fetch_models） ----------
+
+
+def _fake_fetcher(body: str, calls: list | None = None):
+    """模拟 HTTP GET，返回响应体；同时记录调用参数供断言。"""
+
+    def fetcher(url: str, api_key: str, timeout: float) -> str:
+        if calls is not None:
+            calls.append({"url": url, "api_key": api_key, "timeout": timeout})
+        return body
+
+    return fetcher
+
+
+def test_fetch_models_parses_ids_dedups_and_marks_pending() -> None:
+    """普通厂商：解析 data[].id、去重、保持顺序，计费类型标记为待确认。"""
+    body = json.dumps(
+        {
+            "data": [
+                {"id": "glm-4-flash"},
+                {"id": "glm-4-air"},
+                {"id": "glm-4-flash"},  # 重复，应去掉
+                {"id": "  "},  # 空白，应忽略
+                {"name": "no-id"},  # 无 id，应忽略
+            ]
+        }
+    )
+    items = fetch_models(
+        "https://open.bigmodel.cn/api/paas/v4/",
+        "zk",
+        "zhipu",
+        fetcher=_fake_fetcher(body),
+    )
+    assert [item["id"] for item in items] == ["glm-4-flash", "glm-4-air"]
+    assert all(item["billing_type"] is None for item in items)
+    assert all(item["auto"] is False for item in items)
+    assert all("待确认" in item["billing_label"] for item in items)
+
+
+def test_fetch_models_builds_models_url_and_passes_auth() -> None:
+    """验证 GET 地址是 {base_url}/models（去掉尾部斜杠），并带上 Bearer key。"""
+    calls: list = []
+    fetch_models(
+        "https://api.example.com/v1/",
+        "secret-key",
+        "groq",
+        fetcher=_fake_fetcher('{"data": [{"id": "llama"}]}', calls),
+    )
+    assert len(calls) == 1
+    assert calls[0]["url"] == "https://api.example.com/v1/models"
+    assert calls[0]["api_key"] == "secret-key"
+
+
+def test_fetch_models_openrouter_auto_classifies_billing() -> None:
+    """OpenRouter：pricing 为 0 标免费，其余标付费，auto=True。"""
+    body = json.dumps(
+        {
+            "data": [
+                {
+                    "id": "meta-llama/llama-3.3-70b-instruct:free",
+                    "pricing": {"prompt": "0", "completion": "0"},
+                },
+                {
+                    "id": "openai/gpt-4o",
+                    "pricing": {"prompt": "0.0000025", "completion": "0.00001"},
+                },
+                {"id": "some/model-no-pricing"},  # 无 pricing → 保守标付费
+            ]
+        }
+    )
+    items = fetch_models(
+        "https://openrouter.ai/api/v1",
+        "ork",
+        "openrouter",
+        fetcher=_fake_fetcher(body),
+    )
+    assert items[0]["billing_type"] == "free"
+    assert items[0]["auto"] is True
+    assert items[0]["billing_label"] == "免费模型"
+    assert items[1]["billing_type"] == "paid"
+    assert items[1]["auto"] is True
+    assert items[2]["billing_type"] == "paid"
+
+
+def test_fetch_models_rejects_invalid_url() -> None:
+    """非 http(s) 地址拒绝，防止误用 file:// 等协议。"""
+    with pytest.raises(ModelFetchError, match="http"):
+        fetch_models("ftp://example.com", "k", fetcher=_fake_fetcher("{}"))
+
+
+def test_fetch_models_rejects_empty_key() -> None:
+    with pytest.raises(ModelFetchError, match="API Key"):
+        fetch_models("https://api.example.com/v1", "  ", fetcher=_fake_fetcher("{}"))
+
+
+def test_fetch_models_wraps_fetch_error() -> None:
+    """底层请求失败时包装成 ModelFetchError，不泄漏原始异常类型。"""
+
+    def boom(url: str, api_key: str, timeout: float) -> str:
+        raise OSError("connection refused")
+
+    with pytest.raises(ModelFetchError, match="connection refused"):
+        fetch_models("https://api.example.com/v1", "k", fetcher=boom)
+
+
+def test_fetch_models_rejects_bad_json() -> None:
+    with pytest.raises(ModelFetchError, match="JSON"):
+        fetch_models("https://api.example.com/v1", "k", fetcher=_fake_fetcher("not json"))
+
+
+def test_fetch_models_rejects_non_list_data() -> None:
+    with pytest.raises(ModelFetchError, match="data"):
+        fetch_models("https://api.example.com/v1", "k", fetcher=_fake_fetcher('{"data": {}}'))
+
+
+def test_fetch_models_accepts_empty_data() -> None:
+    assert fetch_models("https://api.example.com/v1", "k", fetcher=_fake_fetcher('{"data": []}')) == []

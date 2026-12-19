@@ -1,14 +1,164 @@
-"""免费模型渠道定义与配置解析。
+"""免费 / 积分 / 付费模型渠道定义与配置解析。
 
-每个用户在页面独立配置自己的各厂商 API Key、模型列表与免费截止时间（保存在 MySQL `provider_configs` 表，
-按用户隔离），统一走 OpenAI 兼容协议。
+每个用户在页面独立配置自己的各厂商 API Key、模型列表、计费类型与免费截止时间（保存在 MySQL
+`provider_configs` 表，按用户隔离），统一走 OpenAI 兼容协议。
+
+路由严格遵循计费类型顺序：免费模型 → 积分模型 → 付费模型，同一计费类型内才按优先级排序。
 """
 
 from __future__ import annotations
 
+import json
+import urllib.error
+import urllib.request
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Mapping
+from typing import Callable, Mapping
+
+BILLING_FREE = "free"
+BILLING_CREDIT = "credit"
+BILLING_PAID = "paid"
+
+# 路由时严格遵守的计费类型顺序：数字越小越先尝试
+BILLING_ORDER: dict[str, int] = {
+    BILLING_FREE: 0,
+    BILLING_CREDIT: 1,
+    BILLING_PAID: 2,
+}
+
+BILLING_LABELS: dict[str, str] = {
+    BILLING_FREE: "免费模型",
+    BILLING_CREDIT: "积分模型",
+    BILLING_PAID: "付费模型",
+}
+
+_BILLING_ALIASES: dict[str, str] = {
+    "free": BILLING_FREE,
+    "credit": BILLING_CREDIT,
+    "credits": BILLING_CREDIT,
+    "points": BILLING_CREDIT,
+    "point": BILLING_CREDIT,
+    "paid": BILLING_PAID,
+    "pay": BILLING_PAID,
+    "免费": BILLING_FREE,
+    "免费模型": BILLING_FREE,
+    "积分": BILLING_CREDIT,
+    "积分模型": BILLING_CREDIT,
+    "点数": BILLING_CREDIT,
+    "付费": BILLING_PAID,
+    "付费模型": BILLING_PAID,
+}
+
+
+def parse_billing_type(value: object) -> str:
+    """把计费类型规范化为 free / credit / paid，无法识别时抛出 ValueError。"""
+    text = str(value or "").strip().lower()
+    tier = _BILLING_ALIASES.get(text)
+    if tier is None:
+        raise ValueError(
+            f"计费类型无效：{value!r}（可选 free/credit/paid，或 免费/积分/付费）"
+        )
+    return tier
+
+
+def billing_type_label(value: str | None) -> str:
+    tier = _BILLING_ALIASES.get(str(value or "").strip().lower(), BILLING_PAID)
+    return BILLING_LABELS[tier]
+
+
+class ModelFetchError(Exception):
+    """拉取厂商模型列表失败（地址非法、鉴权失败、网络异常、返回格式异常等）。"""
+
+
+def _default_fetch_models_text(base_url: str, api_key: str, timeout: float) -> str:
+    """默认实现：向 {base_url}/models 发起 GET，带 Bearer 鉴权，返回响应文本。"""
+    request = urllib.request.Request(base_url, method="GET")
+    request.add_header("Authorization", f"Bearer {api_key}")
+    request.add_header("Accept", "application/json")
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return response.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        raise ModelFetchError(f"厂商接口返回 HTTP {exc.code}") from exc
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise ModelFetchError(f"无法连接厂商接口：{exc}") from exc
+
+
+def _openrouter_is_free(entry: dict) -> bool:
+    """OpenRouter：pricing 的 prompt 与 completion 均为 0 才判为免费。"""
+    pricing = entry.get("pricing") if isinstance(entry, dict) else None
+    if not isinstance(pricing, dict):
+        return False
+    for field in ("prompt", "completion"):
+        try:
+            if float(pricing.get(field)) != 0.0:
+                return False
+        except (TypeError, ValueError):
+            return False
+    return True
+
+
+def fetch_models(
+    base_url: str,
+    api_key: str,
+    provider: str = "",
+    *,
+    fetcher: Callable[[str, str, float], str] | None = None,
+    timeout: float = 15.0,
+) -> list[dict]:
+    """从厂商的 OpenAI 兼容 `/models` 接口拉取模型列表。
+
+    返回每项含 `id`、`billing_type`（free/paid 或 None=待确认）、`billing_label`、
+    `auto`（是否自动识别）。仅 OpenRouter 能按 pricing 自动分级，其余厂商计费类型留空
+    由用户手动确认，避免把付费模型误标为免费导致误扣费。
+    """
+    url = str(base_url or "").strip().rstrip("/")
+    if not url.startswith(("http://", "https://")):
+        raise ModelFetchError("接口地址必须是以 http:// 或 https:// 开头的合法地址")
+    if not str(api_key or "").strip():
+        raise ModelFetchError("请先填写该厂商的 API Key 再拉取模型")
+
+    get_text = fetcher or _default_fetch_models_text
+    try:
+        body = get_text(f"{url}/models", api_key.strip(), timeout)
+    except ModelFetchError:
+        raise
+    except Exception as exc:  # 防御性：任何底层异常都包装为领域错误，不泄漏给上层
+        raise ModelFetchError(str(exc) or exc.__class__.__name__) from exc
+
+    try:
+        data = json.loads(body)
+    except (json.JSONDecodeError, TypeError) as exc:
+        raise ModelFetchError("厂商接口返回的不是合法 JSON") from exc
+    if not isinstance(data, dict) or not isinstance(data.get("data"), list):
+        raise ModelFetchError("厂商接口返回格式无效：缺少 data 数组")
+
+    is_openrouter = (provider or "").strip().lower() == "openrouter"
+    items: list[dict] = []
+    seen: set[str] = set()
+    for entry in data["data"]:
+        if not isinstance(entry, dict):
+            continue
+        model_id = str(entry.get("id") or "").strip()
+        if not model_id or model_id in seen:
+            continue
+        seen.add(model_id)
+        billing_type: str | None = None
+        auto = False
+        if is_openrouter:
+            auto = True
+            billing_type = BILLING_FREE if _openrouter_is_free(entry) else BILLING_PAID
+        items.append(
+            {
+                "id": model_id,
+                "billing_type": billing_type,
+                "billing_label": billing_type_label(billing_type)
+                if billing_type
+                else "待确认（请手动选择）",
+                "auto": auto,
+            }
+        )
+    return items
 
 
 @dataclass(frozen=True)
@@ -22,6 +172,8 @@ class ProviderDef:
     extra_key_envs: tuple[str, ...] = ()
     # 配置时的特殊提醒（如必须替换占位符、需实名、免费额度限制等），会在后台配置页显著展示
     note: str = ""
+    # 未显式选择计费类型时的默认值：free 免费 / credit 积分 / paid 付费
+    default_billing_type: str = BILLING_FREE
 
 
 @dataclass(frozen=True)
@@ -33,10 +185,16 @@ class ModelCandidate:
     api_key: str
     free_until: float | None = None
     priority: int = 100
+    billing_type: str = BILLING_FREE
 
     @property
     def key(self) -> str:
         return f"{self.provider}:{self.model}"
+
+    @property
+    def billing_rank(self) -> int:
+        tier = _BILLING_ALIASES.get(str(self.billing_type or "").strip().lower(), BILLING_PAID)
+        return BILLING_ORDER[tier]
 
 
 PROVIDER_DEFS: tuple[ProviderDef, ...] = (
@@ -55,7 +213,8 @@ PROVIDER_DEFS: tuple[ProviderDef, ...] = (
         default_base_url="https://api.deepseek.com/v1",
         default_models=("deepseek-chat",),
         default_priority=20,
-        note="DeepSeek 官方 API 已改为付费，建议设置免费截止时间或仅作为兜底渠道。",
+        default_billing_type=BILLING_PAID,
+        note="DeepSeek 官方 API 已改为付费，默认标记为付费模型（仅在免费 / 积分模型均不可用时才会被尝试，也可在配置中改选计费类型）。",
     ),
     ProviderDef(
         id="siliconflow",
@@ -286,14 +445,26 @@ def parse_model_specs(
     raw: str | None,
     defaults: tuple[str, ...],
     provider_free_until: float | None = None,
-) -> list[tuple[str, float | None]]:
-    """解析模型列表，支持 `模型名@免费截止时间`；未填写则使用默认模型。"""
-    specs: list[tuple[str, float | None]] = []
+) -> list[tuple[str, float | None, str | None]]:
+    """解析模型列表，支持 `模型名@免费截止时间#计费类型`；未填写则使用默认模型。
+
+    返回 `(模型名, 免费截止时间, 计费类型覆盖值或 None)`。
+    计费类型可写 free/credit/paid 或 免费/积分/付费，例如：
+    `glm-4-flash#免费, deepseek-chat@2026-12-31T23:59:59+08:00#付费`
+    """
+    specs: list[tuple[str, float | None, str | None]] = []
     items = raw.split(",") if raw and raw.strip() else list(defaults)
     for item in items:
         text = item.strip()
         if not text:
             continue
+        billing_override: str | None = None
+        if "#" in text:
+            text, tier_text = text.rsplit("#", 1)
+            text = text.strip()
+            billing_override = parse_billing_type(tier_text)
+            if not text:
+                raise ValueError("模型列表中存在空的模型名")
         if "@" in text:
             model, until_text = text.rsplit("@", 1)
             model = model.strip()
@@ -302,20 +473,29 @@ def parse_model_specs(
             model = text
             until = provider_free_until
         if model:
-            specs.append((model, until))
+            specs.append((model, until, billing_override))
     return specs
 
 
 def build_candidates_from_configs(configs: Mapping[str, Mapping[str, object]]) -> list[ModelCandidate]:
-    """根据后台保存的厂商配置构造按优先级排序的免费模型候选列表。
+    """根据保存的厂商配置构造候选模型列表，并严格按计费类型排序。
+
+    排序规则（必须严格遵守）：
+    1. 计费类型：免费模型 (free) → 积分模型 (credit) → 付费模型 (paid)；
+    2. 同一计费类型内按 priority 数字从小到大；
+    3. 相同优先级按内置厂商顺序。
 
     configs 的每个值为包含以下键的字典（从 MySQL provider_configs 解密后得到）：
-    api_key、base_url、models、free_until、enabled、priority。
+    api_key、base_url、models、free_until、enabled、priority、billing_type。
     未配置 API Key 或已停用的厂商会被跳过。
     """
 
-    def sort_key(candidate: ModelCandidate) -> tuple[int, int]:
-        return (candidate.priority, _PROVIDER_ORDER.get(candidate.provider, 999))
+    def sort_key(candidate: ModelCandidate) -> tuple[int, int, int]:
+        return (
+            candidate.billing_rank,
+            candidate.priority,
+            _PROVIDER_ORDER.get(candidate.provider, 999),
+        )
 
     candidates: list[ModelCandidate] = []
     for definition in PROVIDER_DEFS:
@@ -330,6 +510,9 @@ def build_candidates_from_configs(configs: Mapping[str, Mapping[str, object]]) -
 
         base_url = str(config.get("base_url") or "").strip().rstrip("/") or definition.default_base_url
         provider_free_until = parse_free_until(str(config.get("free_until") or ""))
+        provider_billing = parse_billing_type(
+            config.get("billing_type") or definition.default_billing_type
+        )
         specs = parse_model_specs(
             str(config.get("models") or "") or None, definition.default_models, provider_free_until
         )
@@ -337,7 +520,7 @@ def build_candidates_from_configs(configs: Mapping[str, Mapping[str, object]]) -
             priority = int(config.get("priority", definition.default_priority))
         except (TypeError, ValueError):
             priority = definition.default_priority
-        for model, free_until in specs:
+        for model, free_until, billing_override in specs:
             candidates.append(
                 ModelCandidate(
                     provider=definition.id,
@@ -347,6 +530,7 @@ def build_candidates_from_configs(configs: Mapping[str, Mapping[str, object]]) -
                     api_key=api_key,
                     free_until=free_until,
                     priority=priority,
+                    billing_type=billing_override or provider_billing,
                 )
             )
     candidates.sort(key=sort_key)

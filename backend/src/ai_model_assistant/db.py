@@ -131,6 +131,21 @@ def _migrate_provider_configs(cursor) -> None:
         )
 
 
+def _migrate_provider_billing_type(cursor) -> None:
+    """兼容旧库：补充计费类型字段，并把默认付费的 DeepSeek 旧配置标记为付费模型。"""
+    cursor.execute("SHOW COLUMNS FROM provider_configs LIKE 'billing_type'")
+    if cursor.fetchone() is None:
+        cursor.execute(
+            "ALTER TABLE provider_configs ADD COLUMN billing_type VARCHAR(16) NOT NULL DEFAULT 'free' "
+            "COMMENT '计费类型：free免费模型 credit积分模型 paid付费模型（路由严格按 免费→积分→付费 顺序）' "
+            "AFTER models"
+        )
+        # 旧库没有计费类型字段，DeepSeek 官方为付费 API，迁移时标记为 paid，避免被误当作免费模型优先调用
+        cursor.execute(
+            "UPDATE provider_configs SET billing_type = 'paid' WHERE provider = 'deepseek'"
+        )
+
+
 def _migrate_users(cursor) -> None:
     """兼容旧库：为用户表补充禁用登录标记字段。"""
     cursor.execute("SHOW COLUMNS FROM users LIKE 'disabled'")
@@ -166,6 +181,7 @@ def init_db(config: DatabaseConfig | None = None) -> None:
                 cursor.execute(statement)
             _migrate_users(cursor)
             _migrate_provider_configs(cursor)
+            _migrate_provider_billing_type(cursor)
     finally:
         connection.close()
 

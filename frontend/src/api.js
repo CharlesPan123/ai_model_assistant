@@ -54,6 +54,12 @@ export const api = {
   getProviders: () => request('/providers'),
 
   listProviderConfigs: () => request('/provider-configs'),
+  // 从厂商 /models 接口拉取模型列表；api_key 留空时后端复用已保存的密钥
+  fetchProviderModels: (providerId, payload) =>
+    request(`/provider-configs/${encodeURIComponent(providerId)}/fetch-models`, {
+      method: 'POST',
+      body: payload,
+    }),
   saveProviderConfig: (providerId, payload) =>
     request(`/provider-configs/${encodeURIComponent(providerId)}`, { method: 'PUT', body: payload }),
   deleteProviderConfig: (providerId) =>

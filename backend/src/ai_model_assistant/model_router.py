@@ -1,4 +1,4 @@
-"""模型路由器：按顺序尝试免费模型，失败/额度耗尽/免费期已过时自动切换并保持上下文。"""
+"""模型路由器：严格按 免费模型 → 积分模型 → 付费模型 顺序尝试，失败/额度耗尽/免费期已过时自动切换并保持上下文。"""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from typing import Callable, Mapping
 
 from .providers.base import ChatMessage, Provider, ProviderError
 from .providers.openai_compat import OpenAICompatibleProvider
-from .providers.registry import ModelCandidate
+from .providers.registry import ModelCandidate, billing_type_label
 
 FREE_EXPIRED_MESSAGE = "免费期已过"
 
@@ -58,7 +58,8 @@ class ModelRouter:
         rate_limit_cooldown: float = 60.0,
         error_cooldown: float = 15.0,
     ) -> None:
-        self._candidates = list(candidates)
+        # 严格遵守计费类型顺序：免费 → 积分 → 付费；同类型内保持传入顺序（由 registry 按优先级排序）
+        self._candidates = sorted(candidates, key=lambda candidate: candidate.billing_rank)
         self._factory = provider_factory or self._default_factory
         self._clock = clock
         self._monotonic = monotonic
@@ -187,11 +188,11 @@ class ModelRouter:
 
         if not self._candidates:
             raise AllModelsExhaustedError(
-                "尚未配置任何可用的免费模型渠道，请登录后在「厂商 API Key 配置」中填写你自己的厂商 API Key",
+                "尚未配置任何可用的模型渠道，请登录后在「厂商 API Key 配置」中填写你自己的厂商 API Key",
                 attempts,
             )
         raise AllModelsExhaustedError(
-            "所有已接入的免费模型当前均不可用或免费额度已耗尽，请稍后重试或检查你自己的模型渠道配置",
+            "所有已接入的模型（免费 / 积分 / 付费）当前均不可用、额度已耗尽或免费期已过，请稍后重试或检查你自己的模型渠道配置",
             attempts,
         )
 
@@ -215,6 +216,8 @@ class ModelRouter:
                         "provider": candidate.provider,
                         "provider_name": candidate.provider_name,
                         "model": candidate.model,
+                        "billing_type": candidate.billing_type,
+                        "billing_type_label": billing_type_label(candidate.billing_type),
                         "status": status,
                         "free_until": candidate.free_until,
                         "cooldown_until": cooldown_until if cooldown_until > now else None,
@@ -238,6 +241,8 @@ class ModelRouter:
                 "object": "model",
                 "owned_by": candidate.provider,
                 "provider_name": candidate.provider_name,
+                "billing_type": candidate.billing_type,
+                "billing_type_label": billing_type_label(candidate.billing_type),
             }
             for candidate in self._candidates
         ]

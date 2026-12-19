@@ -1,4 +1,4 @@
-"""模型厂商配置（MySQL）：每个用户在页面中独立配置自己的各厂商 API Key、模型、免费截止时间与优先级。
+"""模型厂商配置（MySQL）：每个用户在页面中独立配置自己的各厂商 API Key、模型、计费类型、免费截止时间与优先级。
 
 每个用户相当于独立租户，`provider_configs` 以 `(user_id, provider)` 为主键，配置仅本人可见可用。
 厂商 API Key 使用 Fernet 加密后存入 `provider_configs.api_key_cipher`，接口只返回脱敏信息，
@@ -17,6 +17,7 @@ from .providers.registry import (
     ModelCandidate,
     build_candidates_from_configs,
     get_provider_def,
+    parse_billing_type,
     parse_free_until,
     parse_model_specs,
 )
@@ -60,9 +61,11 @@ def _item_from_row(definition, row: dict | None) -> dict:
     if row:
         priority = int(row.get("priority", definition.default_priority))
         enabled = bool(row.get("enabled", 1))
+        billing_type = row.get("billing_type") or definition.default_billing_type
     else:
         priority = definition.default_priority
         enabled = True
+        billing_type = definition.default_billing_type
     return {
         "id": definition.id,
         "name": definition.name,
@@ -70,10 +73,12 @@ def _item_from_row(definition, row: dict | None) -> dict:
         "default_base_url": definition.default_base_url,
         "default_models": list(definition.default_models),
         "default_priority": definition.default_priority,
+        "default_billing_type": definition.default_billing_type,
         "has_key": has_key,
         "api_key_masked": _mask(row.get("api_key_last4") or "") if has_key else "",
         "base_url": row.get("base_url") or "",
         "models": row.get("models") or "",
+        "billing_type": billing_type,
         "free_until": row.get("free_until") or "",
         "enabled": enabled,
         "priority": priority,
@@ -193,6 +198,25 @@ def upsert_config(
     else:
         enabled = bool(current.get("enabled", 1)) if current else True
 
+    if "billing_type" in payload and payload.get("billing_type") not in (None, ""):
+        billing_raw = payload.get("billing_type")
+        if not isinstance(billing_raw, str):
+            raise ProviderConfigError("计费类型必须是字符串")
+        try:
+            billing_type = parse_billing_type(billing_raw)
+        except ValueError as exc:
+            raise ProviderConfigError(str(exc)) from exc
+    else:
+        billing_type = (
+            current.get("billing_type") or definition.default_billing_type
+            if current
+            else definition.default_billing_type
+        )
+        try:
+            billing_type = parse_billing_type(billing_type)
+        except ValueError:
+            billing_type = definition.default_billing_type
+
     if "priority" in payload and payload.get("priority") not in (None, ""):
         priority_raw = payload.get("priority")
         if isinstance(priority_raw, bool):
@@ -211,14 +235,15 @@ def upsert_config(
         cursor.execute(
             """
             INSERT INTO provider_configs (
-                user_id, provider, api_key_cipher, api_key_last4, base_url, models, free_until,
-                enabled, priority, updated_by, created_at, updated_at
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                user_id, provider, api_key_cipher, api_key_last4, base_url, models, billing_type,
+                free_until, enabled, priority, updated_by, created_at, updated_at
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             ON DUPLICATE KEY UPDATE
                 api_key_cipher = VALUES(api_key_cipher),
                 api_key_last4 = VALUES(api_key_last4),
                 base_url = VALUES(base_url),
                 models = VALUES(models),
+                billing_type = VALUES(billing_type),
                 free_until = VALUES(free_until),
                 enabled = VALUES(enabled),
                 priority = VALUES(priority),
@@ -232,6 +257,7 @@ def upsert_config(
                 last4 if last4 else "",
                 base_url,
                 models,
+                billing_type,
                 free_until,
                 1 if enabled else 0,
                 priority,
@@ -256,6 +282,31 @@ def delete_config(conn: pymysql.connections.Connection, provider_id: str, actor:
     conn.commit()
 
 
+def get_api_key_for_fetch(
+    conn: pymysql.connections.Connection, provider_id: str, user_id: int
+) -> str:
+    """返回当前用户已保存的某厂商明文 Key（解密），未配置或解密失败时返回空串。
+
+    仅用于「拉取模型列表」时复用已保存密钥，避免用户在表单里重新填写；返回值不会下发前端。
+    """
+    definition = get_provider_def(provider_id)
+    if definition is None:
+        return ""
+    with conn.cursor() as cursor:
+        cursor.execute(
+            "SELECT api_key_cipher FROM provider_configs WHERE user_id = %s AND provider = %s",
+            (user_id, definition.id),
+        )
+        row = cursor.fetchone()
+    cipher = row.get("api_key_cipher") if row else None
+    if not cipher:
+        return ""
+    try:
+        return decrypt_secret(cipher)
+    except ValueError:
+        return ""
+
+
 def load_candidates(conn: pymysql.connections.Connection, user_id: int) -> list[ModelCandidate]:
     """读取当前用户的厂商配置并构造按优先级排序的模型候选列表（供该用户专属路由器使用）。"""
     rows = _fetch_rows(conn, user_id)
@@ -272,6 +323,7 @@ def load_candidates(conn: pymysql.connections.Connection, user_id: int) -> list[
             "api_key": api_key,
             "base_url": row.get("base_url") or "",
             "models": row.get("models") or "",
+            "billing_type": row.get("billing_type") or "free",
             "free_until": row.get("free_until") or "",
             "enabled": bool(row.get("enabled", 1)),
             "priority": int(row.get("priority", 100)),

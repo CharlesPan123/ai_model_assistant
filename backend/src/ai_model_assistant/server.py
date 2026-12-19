@@ -14,6 +14,7 @@
 - GET  /api/stats           当前用户用量统计
 - GET  /api/providers       当前用户免费模型渠道及可用状态
 - GET  /api/provider-configs          查看自己各厂商配置（API Key 仅脱敏展示）
+- POST /api/provider-configs/<厂商>/fetch-models  从厂商 /models 接口拉取模型列表（仅 OpenRouter 自动分级）
 - PUT  /api/provider-configs/<厂商>   保存自己的厂商 API Key / 模型 / 免费截止时间 / 优先级
 - DELETE /api/provider-configs/<厂商> 清除自己的厂商配置
 - GET  /api/admin/users               管理员：查看注册用户列表与总数
@@ -49,7 +50,13 @@ from .auth import AuthError
 from .config import DatabaseConfig, load_dotenv
 from .model_router import AllModelsExhaustedError, ModelRouter, build_router
 from .provider_configs import ProviderConfigError
-from .providers.registry import PROVIDER_DEFS, ModelCandidate
+from .providers.registry import (
+    PROVIDER_DEFS,
+    ModelCandidate,
+    ModelFetchError,
+    fetch_models,
+    get_provider_def,
+)
 
 MAX_BODY_BYTES = 1024 * 1024  # 1 MB
 SESSION_COOKIE = "session"
@@ -60,6 +67,7 @@ CORS_HEADERS = [("Access-Control-Allow-Origin", "*")]
 class AppContext:
     db_config: DatabaseConfig
     router_factory: Callable[[list[ModelCandidate]], ModelRouter] = build_router
+    models_fetcher: Callable[[str, str, str], list[dict]] = fetch_models
     session_days: int = 7
     static_dir: Path | None = None
     cookie_secure: bool = False
@@ -331,6 +339,10 @@ def make_handler(app: AppContext) -> type[BaseHTTPRequestHandler]:
                 if path == "/api/keys":
                     self._post_key(conn)
                     return
+                if path.startswith("/api/provider-configs/") and path.endswith("/fetch-models"):
+                    provider_id = unquote(path[len("/api/provider-configs/") : -len("/fetch-models")])
+                    self._post_fetch_models(conn, provider_id)
+                    return
                 if path == "/v1/chat/completions":
                     self._post_chat(conn)
                     return
@@ -470,6 +482,40 @@ def make_handler(app: AppContext) -> type[BaseHTTPRequestHandler]:
                 return
             self._send_json(
                 HTTPStatus.OK, {"providers": provider_configs.list_configs(conn, user["id"])}
+            )
+
+        def _post_fetch_models(self, conn: pymysql.connections.Connection, provider_id: str) -> None:
+            """从厂商 /models 接口拉取模型列表；API Key 可传新值，留空则复用已保存密钥。"""
+            user = self._require_user(conn)
+            if user is None:
+                return
+            definition = get_provider_def(provider_id)
+            if definition is None:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "未知的模型厂商"})
+                return
+            try:
+                data = self._read_json()
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+
+            base_url = str(data.get("base_url") or "").strip() or definition.default_base_url
+            api_key = str(data.get("api_key") or "").strip()
+            if not api_key:
+                api_key = provider_configs.get_api_key_for_fetch(conn, definition.id, user["id"])
+            try:
+                models = self.context.models_fetcher(base_url, api_key, definition.id)
+            except ModelFetchError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "provider": definition.id,
+                    "provider_name": definition.name,
+                    "models": models,
+                    "auto_billing": definition.id == "openrouter",
+                },
             )
 
         def _put_provider_config(self, conn: pymysql.connections.Connection, provider_id: str) -> None:

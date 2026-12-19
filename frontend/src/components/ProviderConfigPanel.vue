@@ -12,15 +12,40 @@ const editing = ref(null)
 const saving = ref(false)
 const editError = ref('')
 
+// 自动拉取模型列表相关的状态
+const fetchingModels = ref(false)
+const fetchNotice = ref('')
+const fetchedModels = ref([]) // 每项：{ id, billing_type, billing_label, auto, selected }
+const fetchedProvider = ref('')
+
 const form = reactive({
   api_key: '',
   models: '',
+  billing_type: 'free',
   free_until: '',
   base_url: '',
   priority: 100,
   enabled: true,
   clear_api_key: false,
 })
+
+const billingOptions = [
+  { value: 'free', label: '免费模型', hint: '最优先尝试，所有免费模型都不可用时才会使用积分 / 付费模型' },
+  { value: 'credit', label: '积分模型', hint: '仅在免费模型全部不可用时尝试，优先于付费模型' },
+  { value: 'paid', label: '付费模型', hint: '最低优先级，仅在免费 / 积分模型都不可用时才会尝试' },
+]
+
+const billingLabels = {
+  free: '免费模型',
+  credit: '积分模型',
+  paid: '付费模型',
+}
+
+const billingBadgeClass = {
+  free: 'badge-green',
+  credit: 'badge-blue',
+  paid: 'badge-orange',
+}
 
 const configuredCount = computed(() => providers.value.filter((item) => item.has_key).length)
 const enabledCount = computed(
@@ -50,8 +75,12 @@ function showNotice(message) {
 function openEdit(item) {
   editing.value = item
   editError.value = ''
+  fetchNotice.value = ''
+  fetchedModels.value = []
+  fetchedProvider.value = ''
   form.api_key = ''
   form.models = item.models || ''
+  form.billing_type = item.billing_type || item.default_billing_type || 'free'
   form.free_until = item.free_until || ''
   form.base_url = item.base_url || ''
   form.priority = item.priority
@@ -63,6 +92,72 @@ function closeEdit() {
   if (saving.value) return
   editing.value = null
   editError.value = ''
+}
+
+// 解析已填写的模型字符串，提取出模型名（去掉 #计费类型 与 @截止时间）用于回填勾选态
+function selectedModelIds() {
+  return form.models
+    .split(',')
+    .map((part) => part.trim().split('@')[0].split('#')[0].trim())
+    .filter(Boolean)
+}
+
+// 调用后端 /models 接口拉取模型；已勾选过的模型保持勾选，计费类型自动识别结果作为默认选择
+async function fetchModels() {
+  if (!editing.value || fetchingModels.value) return
+  fetchNotice.value = ''
+  editError.value = ''
+  fetchingModels.value = true
+  try {
+    const data = await api.fetchProviderModels(editing.value.id, {
+      base_url: form.base_url.trim(),
+      api_key: form.api_key.trim(),
+    })
+    const alreadySelected = new Set(selectedModelIds())
+    fetchedModels.value = (data.models || []).map((item) => ({
+      ...item,
+      selected: alreadySelected.has(item.id),
+    }))
+    fetchedProvider.value = data.provider
+    if (!fetchedModels.value.length) {
+      fetchNotice.value = '该厂商接口返回了空模型列表，请检查接口地址与密钥。'
+    } else if (data.auto_billing) {
+      fetchNotice.value = `已拉取 ${fetchedModels.value.length} 个模型，并根据 OpenRouter 价格自动标记免费 / 付费，请核对后勾选。`
+    } else {
+      fetchNotice.value = `已拉取 ${fetchedModels.value.length} 个模型；该厂商无法自动识别计费类型，请勾选后为每个模型手动选择。`
+    }
+  } catch (err) {
+    editError.value = err.message || '拉取模型失败'
+  } finally {
+    fetchingModels.value = false
+  }
+}
+
+// 根据勾选的模型与各自的计费类型重新生成 models 字符串，保留用户为单个模型设置的截止时间
+function applyFetchedModels() {
+  const chosen = fetchedModels.value.filter((item) => item.selected)
+  const existing = {}
+  form.models
+    .split(',')
+    .map((part) => part.trim())
+    .filter(Boolean)
+    .forEach((part) => {
+      const [nameAndUntil] = part.split('#')
+      const [name, until] = nameAndUntil.split('@')
+      existing[name.trim()] = (until || '').trim()
+    })
+  const parts = chosen.map((item) => {
+    const until = existing[item.id] || ''
+    const withUntil = until ? `${item.id}@${until}` : item.id
+    const tier = item.billing_type ? billingLabels[item.billing_type] : ''
+    return tier ? `${withUntil}#${tier}` : withUntil
+  })
+  form.models = parts.join(', ')
+  if (!chosen.length) {
+    fetchNotice.value = '尚未勾选任何模型，models 已清空。'
+  } else {
+    fetchNotice.value = `已填入 ${chosen.length} 个模型到模型列表，保存后生效。`
+  }
 }
 
 function setFreeUntilDays(days) {
@@ -93,6 +188,7 @@ async function save() {
 
   const payload = {
     models: form.models.trim(),
+    billing_type: form.billing_type,
     free_until: form.free_until.trim(),
     base_url: form.base_url.trim(),
     priority,
@@ -138,6 +234,14 @@ function statusOf(item) {
   return { label: '已启用', cls: 'badge-green' }
 }
 
+function billingLabel(item) {
+  return billingLabels[item.billing_type] || billingLabels[item.default_billing_type] || '免费模型'
+}
+
+function billingClass(item) {
+  return billingBadgeClass[item.billing_type] || 'badge-green'
+}
+
 onMounted(load)
 </script>
 
@@ -147,7 +251,7 @@ onMounted(load)
       <div>
         <h3>厂商 API Key 配置</h3>
         <p class="muted">
-          为当前账户填写各免费模型厂商的 API Key、模型与免费截止时间，保存后立即生效，无需修改
+          为当前账户填写各厂商的 API Key、模型、计费类型与免费截止时间，保存后立即生效，无需修改
           <code>.env</code> 或重启服务。
         </p>
       </div>
@@ -160,7 +264,8 @@ onMounted(load)
       <strong>安全说明</strong>
       <span>
         每个账户都是独立租户，厂商 API Key 配置仅自己可见可用；密钥使用对称加密后保存到 MySQL，页面只展示末四位。
-        未填写 API Key 或已停用的厂商会自动跳过。优先级数字越小越靠前，多个模型按优先级依次尝试，失败或免费期已过时自动切换到下一个。
+        未填写 API Key 或已停用的厂商会自动跳过。路由<strong>严格遵守 免费模型 → 积分模型 → 付费模型 的顺序</strong>，
+        只有前一类全部不可用时才会尝试下一类；同一计费类型内才按优先级数字从小到大排序。
       </span>
     </div>
 
@@ -183,6 +288,7 @@ onMounted(load)
             <th>状态</th>
             <th>API Key</th>
             <th>模型列表</th>
+            <th>计费类型</th>
             <th>免费截止时间</th>
             <th>接口地址</th>
             <th>优先级</th>
@@ -212,6 +318,9 @@ onMounted(load)
                 <span class="muted">默认：</span>
                 <code>{{ item.default_models.join(', ') }}</code>
               </template>
+            </td>
+            <td class="nowrap-cell">
+              <span :class="['badge', billingClass(item)]">{{ billingLabel(item) }}</span>
             </td>
             <td class="nowrap-cell">
               <template v-if="item.free_until">{{ item.free_until }}</template>
@@ -299,7 +408,65 @@ onMounted(load)
               :disabled="saving"
             />
             <small class="field-hint">
-              可写 <code>模型名@2026-12-31T23:59:59+08:00</code> 为单个模型指定免费截止时间（需完整 ISO 时间）；留空使用默认模型。
+              可写 <code>模型名@2026-12-31T23:59:59+08:00</code> 为单个模型指定免费截止时间；
+              也可追加 <code>#免费 / #积分 / #付费</code> 单独标记某个模型的计费类型（如
+              <code>deepseek-chat#付费</code>）；留空使用默认模型。
+            </small>
+            <div class="fetch-models-row">
+              <button
+                class="ghost-btn"
+                type="button"
+                :disabled="fetchingModels || saving"
+                @click="fetchModels"
+              >
+                {{ fetchingModels ? '拉取中…' : '从接口拉取模型' }}
+              </button>
+              <small class="field-hint">
+                填写接口地址与密钥后拉取 <code>/models</code> 列表；留空密钥则复用已保存的密钥。
+              </small>
+            </div>
+            <p v-if="fetchNotice" class="form-notice">{{ fetchNotice }}</p>
+
+            <div v-if="fetchedModels.length" class="fetched-models">
+              <div class="fetched-models-head">
+                <strong>拉取到的模型（勾选后点「填入模型列表」）</strong>
+                <span class="muted">{{ fetchedModels.filter((m) => m.selected).length }} / {{ fetchedModels.length }} 已选</span>
+              </div>
+              <div class="fetched-models-list">
+                <label v-for="item in fetchedModels" :key="item.id" class="fetched-model-row">
+                  <input v-model="item.selected" type="checkbox" />
+                  <code class="fetched-model-id">{{ item.id }}</code>
+                  <span v-if="item.auto" class="badge" :class="billingBadgeClass[item.billing_type]">
+                    {{ item.billing_label }}（自动）
+                  </span>
+                  <select
+                    v-else
+                    v-model="item.billing_type"
+                    class="fetched-tier-select"
+                    :disabled="!item.selected"
+                  >
+                    <option value="free">免费模型</option>
+                    <option value="credit">积分模型</option>
+                    <option value="paid">付费模型</option>
+                  </select>
+                </label>
+              </div>
+              <button class="primary-btn" type="button" @click="applyFetchedModels">
+                填入模型列表
+              </button>
+            </div>
+          </label>
+
+          <label class="field">
+            <span>计费类型（决定严格路由顺序）</span>
+            <select v-model="form.billing_type" :disabled="saving">
+              <option v-for="option in billingOptions" :key="option.value" :value="option.value">
+                {{ option.label }}（{{ option.hint }}）
+              </option>
+            </select>
+            <small class="field-hint">
+              路由严格按 <strong>免费模型 → 积分模型 → 付费模型</strong> 排序，优先级数字无法让付费模型越过免费或积分模型；
+              同一计费类型内才按优先级数字从小到大尝试。单个模型可用 <code>#免费</code> / <code>#积分</code> / <code>#付费</code> 覆盖此处的厂商默认计费类型。
             </small>
           </label>
 
