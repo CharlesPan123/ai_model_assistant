@@ -651,9 +651,43 @@ def make_handler(app: AppContext) -> type[BaseHTTPRequestHandler]:
             router = self.context.get_router(conn, record["user_id"])
 
             started = time.perf_counter()
+
+            def log_call(
+                *,
+                status: str,
+                provider: str = "",
+                provider_name: str = "",
+                model: str = "",
+                failover_count: int = 0,
+                attempts: list | None = None,
+                prompt_tokens: int = 0,
+                completion_tokens: int = 0,
+                total_tokens: int = 0,
+                error: str = "",
+            ) -> None:
+                """每一次进入本接口的请求都留痕（成功/失败一致记录）。"""
+                duration_ms = max(0, int(round((time.perf_counter() - started) * 1000)))
+                usage.log_request(
+                    conn,
+                    user_id=record["user_id"],
+                    api_key_id=record["id"],
+                    provider=provider,
+                    provider_name=provider_name,
+                    model=model,
+                    status=status,
+                    duration_ms=duration_ms,
+                    failover_count=failover_count,
+                    attempts=attempts or [],
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
+                    total_tokens=total_tokens,
+                    error=error,
+                )
+
             try:
                 data = self._read_json()
             except ValueError as exc:
+                log_call(status="failed", error=str(exc))
                 self._send_openai_error(
                     HTTPStatus.BAD_REQUEST, str(exc), "invalid_request_error", "invalid_json"
                 )
@@ -661,20 +695,7 @@ def make_handler(app: AppContext) -> type[BaseHTTPRequestHandler]:
 
             messages, error = normalize_messages(data.get("messages"))
             if error is not None or messages is None:
-                duration_ms = max(0, int(round((time.perf_counter() - started) * 1000)))
-                usage.log_request(
-                    conn,
-                    user_id=record["user_id"],
-                    api_key_id=record["id"],
-                    provider="",
-                    provider_name="",
-                    model="",
-                    status="failed",
-                    duration_ms=duration_ms,
-                    failover_count=0,
-                    attempts=[],
-                    error=error or "messages 无效",
-                )
+                log_call(status="failed", error=error or "messages 无效")
                 self._send_openai_error(
                     HTTPStatus.BAD_REQUEST, error or "messages 无效", "invalid_request_error", "invalid_messages"
                 )
@@ -683,17 +704,9 @@ def make_handler(app: AppContext) -> type[BaseHTTPRequestHandler]:
             try:
                 result = router.route(messages)
             except AllModelsExhaustedError as exc:  # noqa: PERF203
-                duration_ms = max(0, int(round((time.perf_counter() - started) * 1000)))
                 api_keys.touch_last_used(conn, record["id"])
-                usage.log_request(
-                    conn,
-                    user_id=record["user_id"],
-                    api_key_id=record["id"],
-                    provider="",
-                    provider_name="",
-                    model="",
+                log_call(
                     status="failed",
-                    duration_ms=duration_ms,
                     failover_count=exc.failover_count,
                     attempts=exc.attempts,
                     error=str(exc),
@@ -706,24 +719,28 @@ def make_handler(app: AppContext) -> type[BaseHTTPRequestHandler]:
                     attempts=exc.attempts,
                 )
                 return
+            except Exception as exc:  # 未预期异常也留痕，避免这次请求凭空消失
+                api_keys.touch_last_used(conn, record["id"])
+                log_call(status="failed", error=f"内部错误：{exc}")
+                self._send_openai_error(
+                    HTTPStatus.INTERNAL_SERVER_ERROR,
+                    "服务内部错误",
+                    "server_error",
+                    "internal_error",
+                )
+                return
 
-            duration_ms = max(0, int(round((time.perf_counter() - started) * 1000)))
             api_keys.touch_last_used(conn, record["id"])
-            usage.log_request(
-                conn,
-                user_id=record["user_id"],
-                api_key_id=record["id"],
+            log_call(
+                status="success",
                 provider=result.provider,
                 provider_name=result.provider_name,
                 model=result.model,
-                status="success",
-                duration_ms=duration_ms,
                 failover_count=result.failover_count,
                 attempts=result.attempts,
                 prompt_tokens=result.prompt_tokens,
                 completion_tokens=result.completion_tokens,
                 total_tokens=result.total_tokens,
-                error="",
             )
             self._send_json(
                 HTTPStatus.OK,

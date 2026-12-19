@@ -29,6 +29,11 @@ function providerLabel(item) {
   return item.provider_name || item.provider || '—'
 }
 
+const attemptStatusLabel = (status) =>
+  ({ success: '成功', error: '失败', skipped: '跳过' })[status] || status || '—'
+const attemptStatusClass = (status) =>
+  ({ success: 'badge-green', error: 'badge-red', skipped: 'badge-gray' })[status] || 'badge-gray'
+
 onMounted(load)
 </script>
 
@@ -68,9 +73,9 @@ onMounted(load)
           <span class="stat-sub">平均每次 {{ formatDuration(stats.totals.avg_duration_ms) }}</span>
         </div>
         <div class="stat-card">
-          <span class="stat-label">自动切换次数</span>
+          <span class="stat-label">失败切换次数</span>
           <strong class="stat-value">{{ formatNumber(stats.totals.failover_count) }}</strong>
-          <span class="stat-sub">模型失效 / 额度耗尽时切换</span>
+          <span class="stat-sub">仅真实调用失败后切换，跳过冷却不计入</span>
         </div>
         <div class="stat-card">
           <span class="stat-label">Token 总用量</span>
@@ -89,7 +94,7 @@ onMounted(load)
               <th>请求数</th>
               <th>累计耗时</th>
               <th>平均耗时</th>
-              <th>切换次数</th>
+              <th>失败切换</th>
               <th>输入 Token</th>
               <th>输出 Token</th>
               <th>总 Token</th>
@@ -112,6 +117,40 @@ onMounted(load)
               <td>{{ formatNumber(item.prompt_tokens) }}</td>
               <td>{{ formatNumber(item.completion_tokens) }}</td>
               <td>{{ formatNumber(item.total_tokens) }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h4 class="section-title">按厂商尝试明细 <span class="muted">（含切换经过的模型与每次耗时）</span></h4>
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>厂商 / 模型</th>
+              <th>尝试次数</th>
+              <th>成功</th>
+              <th>失败</th>
+              <th>跳过</th>
+              <th>累计耗时</th>
+              <th>平均耗时</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-if="!stats.by_attempt || !stats.by_attempt.length">
+              <td colspan="7" class="empty-cell">暂无尝试明细</td>
+            </tr>
+            <tr v-for="item in stats.by_attempt" :key="`attempt:${item.provider}:${item.model}`">
+              <td>
+                <div class="strong-cell">{{ item.provider_name }}</div>
+                <code class="muted-code">{{ item.provider }} / {{ item.model }}</code>
+              </td>
+              <td>{{ formatNumber(item.attempts) }}</td>
+              <td><span class="badge badge-green">{{ formatNumber(item.success) }}</span></td>
+              <td><span class="badge badge-red">{{ formatNumber(item.error) }}</span></td>
+              <td><span class="badge badge-gray">{{ formatNumber(item.skipped) }}</span></td>
+              <td>{{ formatDuration(item.total_duration_ms) }}</td>
+              <td>{{ formatDuration(item.avg_duration_ms) }}</td>
             </tr>
           </tbody>
         </table>
@@ -161,14 +200,15 @@ onMounted(load)
               <th>厂商 / 模型</th>
               <th>状态</th>
               <th>耗时</th>
-              <th>切换</th>
+              <th>失败切换</th>
+              <th>逐次尝试（厂商 / 模型 · 状态 · 耗时）</th>
               <th>总 Token</th>
               <th>错误信息</th>
             </tr>
           </thead>
           <tbody>
             <tr v-if="!stats.recent.length">
-              <td colspan="9" class="empty-cell">暂无调用记录</td>
+              <td colspan="10" class="empty-cell">暂无调用记录</td>
             </tr>
             <tr v-for="item in stats.recent" :key="item.id">
               <td class="nowrap-cell">{{ formatDateTime(item.created_at) }}</td>
@@ -188,6 +228,19 @@ onMounted(load)
               </td>
               <td class="nowrap-cell">{{ formatDuration(item.duration_ms) }}</td>
               <td>{{ formatNumber(item.failover_count) }}</td>
+              <td class="attempts-cell">
+                <template v-if="item.attempts && item.attempts.length">
+                  <div v-for="(attempt, index) in item.attempts" :key="index" class="attempt-line">
+                    <span class="attempt-index">{{ index + 1 }}</span>
+                    <span :class="['badge', attemptStatusClass(attempt.status)]">{{ attemptStatusLabel(attempt.status) }}</span>
+                    <span class="attempt-provider">{{ attempt.provider_name || attempt.provider || '—' }}</span>
+                    <code class="muted-code">{{ attempt.model || '—' }}</code>
+                    <span class="muted">{{ formatDuration(attempt.duration_ms) }}</span>
+                    <span v-if="attempt.error_kind" class="muted" :title="attempt.error || ''">（{{ attempt.error_kind }}）</span>
+                  </div>
+                </template>
+                <span v-else class="muted">无逐次明细</span>
+              </td>
               <td>{{ formatNumber(item.total_tokens) }}</td>
               <td class="error-cell" :title="item.error || ''">{{ item.error || '—' }}</td>
             </tr>

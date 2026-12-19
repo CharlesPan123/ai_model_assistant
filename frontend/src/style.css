@@ -714,6 +714,37 @@ code {
   word-break: break-word;
 }
 
+/* 最近调用记录：逐次尝试明细 */
+.attempts-cell {
+  min-width: 260px;
+  max-width: 460px;
+  line-height: 1.7;
+}
+
+.attempt-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 0;
+  font-size: 12px;
+  border-bottom: 1px dashed var(--border, #e2e8f0);
+}
+
+.attempt-line:last-child {
+  border-bottom: none;
+}
+
+.attempt-index {
+  flex: 0 0 18px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.attempt-provider {
+  font-weight: 600;
+}
+
 .config-cell {
   max-width: 240px;
   line-height: 1.7;

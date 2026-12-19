@@ -208,6 +208,19 @@ def test_keys_chat_failover_context_and_stats(server_env) -> None:
     assert status == 400
     assert payload["error"]["code"] == "invalid_messages"
 
+    # 非法 JSON 请求同样留痕（认证通过后的每一次请求都记录）
+    bad_req = urllib.request.Request(
+        base_url + "/v1/chat/completions",
+        data=b"{not json",
+        headers={"Content-Type": "application/json", **auth_headers},
+        method="POST",
+    )
+    try:
+        admin.opener.open(bad_req, timeout=10)
+        raise AssertionError("非法 JSON 应返回 400")
+    except urllib.error.HTTPError as exc:
+        assert exc.code == 400
+
     # 渠道状态
     status, _, payload = admin.request("GET", "/api/providers")
     assert status == 200
@@ -219,10 +232,12 @@ def test_keys_chat_failover_context_and_stats(server_env) -> None:
     # 管理员查看自己的统计
     status, _, stats = admin.request("GET", "/api/stats")
     assert status == 200
-    assert stats["totals"]["requests"] == 3
+    # 2 次成功 + 无效 messages + 非法 JSON = 4 次，全部留痕
+    assert stats["totals"]["requests"] == 4
     assert stats["totals"]["success"] == 2
-    assert stats["totals"]["failed"] == 1
-    assert stats["totals"]["failover_count"] == 2
+    assert stats["totals"]["failed"] == 2
+    # 首次调用 1 次真实失败切换；第二次是 zhipu 冷却跳过，不计切换
+    assert stats["totals"]["failover_count"] == 1
     assert stats["totals"]["total_tokens"] == 24
     assert [p["model"] for p in stats["by_provider"]] == ["llama-free"]
     assert stats["by_provider"][0]["provider_name"] == "Groq"
@@ -279,7 +294,7 @@ def test_keys_chat_failover_context_and_stats(server_env) -> None:
     status, _, payload = bob.request("DELETE", f"/api/keys/{key_id}")
     assert status == 403
     status, _, stats_admin_all = admin.request("GET", "/api/stats?scope=all")
-    assert status == 200 and stats_admin_all["totals"]["requests"] == 3
+    assert status == 200 and stats_admin_all["totals"]["requests"] == 4
 
     status, _, payload = admin.request("DELETE", f"/api/keys/{key_id}")
     assert status == 200

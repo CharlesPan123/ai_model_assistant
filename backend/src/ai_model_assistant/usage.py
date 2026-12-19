@@ -9,11 +9,111 @@ from typing import Any
 import pymysql
 
 from .db import db_to_epoch, epoch_to_db
+from .model_router import count_failovers
 from .providers.registry import PROVIDER_NAMES
 
 
 def _truncate(value: str, limit: int) -> str:
     return value if len(value) <= limit else value[: limit - 1] + "…"
+
+
+def _parse_attempts(raw: object) -> list[dict]:
+    """把 attempts_json 解析为明细列表；空值或损坏数据返回空列表。"""
+    if not raw:
+        return []
+    try:
+        value = json.loads(raw) if isinstance(raw, str) else raw
+    except (ValueError, TypeError):
+        return []
+    return value if isinstance(value, list) else []
+
+
+def analyze_attempts(rows: list[dict]) -> dict:
+    """从调用日志的尝试明细重算统计口径，兼容历史错误数据。
+
+    返回：
+    - failover_by_id / failover_by_provider / failover_by_key / failover_by_user：
+      按各维度重算的切换次数（仅真实失败且后续还有候选）；
+    - total_failover：重算后的总切换次数；
+    - by_attempt：按厂商 / 模型汇总的逐次尝试统计（含 skipped / error / success 与耗时）；
+    - attempts_by_id：日志 ID -> 逐次尝试明细（供最近调用记录展示）。
+    明细缺失或损坏时回退到存储的 failover_count，不丢历史统计。
+    """
+    failover_by_id: dict[object, int] = {}
+    failover_by_provider: dict[tuple[str, str], int] = {}
+    failover_by_key: dict[str, int] = {}
+    failover_by_user: dict[object, int] = {}
+    attempts_by_id: dict[object, list[dict]] = {}
+    attempt_buckets: dict[tuple[str, str], dict] = {}
+
+    total_failover = 0
+    for row in rows:
+        attempts = _parse_attempts(row.get("attempts_json"))
+        log_id = row.get("id")
+        attempts_by_id[log_id] = attempts
+
+        if attempts:
+            failover = count_failovers(attempts)
+        else:
+            failover = max(0, int(row.get("failover_count") or 0))
+        failover_by_id[log_id] = failover
+        total_failover += failover
+
+        provider = str(row.get("provider") or "")
+        provider_key = (provider, str(row.get("model") or ""))
+        failover_by_provider[provider_key] = failover_by_provider.get(provider_key, 0) + failover
+        key_id = str(row.get("api_key_id") or "")
+        failover_by_key[key_id] = failover_by_key.get(key_id, 0) + failover
+        user_id = row.get("user_id")
+        failover_by_user[user_id] = failover_by_user.get(user_id, 0) + failover
+
+        for item in attempts:
+            if not isinstance(item, dict):
+                continue
+            bucket_key = (str(item.get("provider") or ""), str(item.get("model") or ""))
+            bucket = attempt_buckets.setdefault(
+                bucket_key,
+                {
+                    "provider": bucket_key[0],
+                    "provider_name": str(item.get("provider_name") or ""),
+                    "model": bucket_key[1],
+                    "attempts": 0,
+                    "success": 0,
+                    "error": 0,
+                    "skipped": 0,
+                    "total_duration_ms": 0,
+                },
+            )
+            if not bucket["provider_name"] and item.get("provider_name"):
+                bucket["provider_name"] = str(item["provider_name"])
+            bucket["attempts"] += 1
+            status = str(item.get("status") or "")
+            if status in ("success", "error", "skipped"):
+                bucket[status] += 1
+            bucket["total_duration_ms"] += max(0, int(item.get("duration_ms") or 0))
+
+    by_attempt = []
+    for bucket in attempt_buckets.values():
+        provider = bucket["provider"]
+        bucket["provider_name"] = (
+            bucket["provider_name"] or PROVIDER_NAMES.get(provider, provider)
+        )
+        attempts_count = bucket["attempts"]
+        bucket["avg_duration_ms"] = (
+            round(bucket["total_duration_ms"] / attempts_count) if attempts_count else 0
+        )
+        by_attempt.append(bucket)
+    by_attempt.sort(key=lambda item: (-item["attempts"], item["provider"], item["model"]))
+
+    return {
+        "failover_by_id": failover_by_id,
+        "failover_by_provider": failover_by_provider,
+        "failover_by_key": failover_by_key,
+        "failover_by_user": failover_by_user,
+        "total_failover": total_failover,
+        "by_attempt": by_attempt,
+        "attempts_by_id": attempts_by_id,
+    }
 
 
 def log_request(
@@ -92,6 +192,20 @@ def get_stats(
 
     with conn.cursor() as cursor:
         condition, params = where("l")
+
+        # 先取回筛选范围内所有日志的明细，用于重算切换次数与逐次尝试统计（兼容历史错误数据）
+        cursor.execute(
+            f"""
+            SELECT l.id, l.provider, l.model, l.api_key_id, l.user_id,
+                   l.failover_count, l.attempts_json
+            FROM usage_logs l
+            WHERE {condition}
+            ORDER BY l.id DESC
+            """,
+            params,
+        )
+        analysis = analyze_attempts(cursor.fetchall() or [])
+
         cursor.execute(
             f"""
             SELECT
@@ -119,6 +233,7 @@ def get_stats(
             "completion_tokens": int(totals_row.get("completion_tokens") or 0),
             "total_tokens": int(totals_row.get("total_tokens") or 0),
         }
+        totals["failover_count"] = analysis["total_failover"]
         totals["avg_duration_ms"] = (
             round(totals["total_duration_ms"] / totals["requests"]) if totals["requests"] else 0
         )
@@ -153,7 +268,9 @@ def get_stats(
                     "requests": requests,
                     "total_duration_ms": total_ms,
                     "avg_duration_ms": round(total_ms / requests) if requests else 0,
-                    "failover_count": int(row["failover_count"] or 0),
+                    "failover_count": analysis["failover_by_provider"].get(
+                        (provider_id, str(row["model"] or "")), 0
+                    ),
                     "prompt_tokens": int(row["prompt_tokens"] or 0),
                     "completion_tokens": int(row["completion_tokens"] or 0),
                     "total_tokens": int(row["total_tokens"] or 0),
@@ -187,7 +304,9 @@ def get_stats(
                 "owner": row["owner"],
                 "requests": int(row["requests"] or 0),
                 "total_duration_ms": int(row["total_duration_ms"] or 0),
-                "failover_count": int(row["failover_count"] or 0),
+                "failover_count": analysis["failover_by_key"].get(
+                    str(row["api_key_id"] or ""), 0
+                ),
                 "total_tokens": int(row["total_tokens"] or 0),
                 "last_used_at": db_to_epoch(row["last_used_at"]),
             }
@@ -217,7 +336,7 @@ def get_stats(
                 "username": row["username"],
                 "requests": int(row["requests"] or 0),
                 "total_duration_ms": int(row["total_duration_ms"] or 0),
-                "failover_count": int(row["failover_count"] or 0),
+                "failover_count": analysis["failover_by_user"].get(row["user_id"], 0),
                 "total_tokens": int(row["total_tokens"] or 0),
             }
             for row in cursor.fetchall()
@@ -252,12 +371,13 @@ def get_stats(
                 "model": row["model"],
                 "status": row["status"],
                 "duration_ms": int(row["duration_ms"] or 0),
-                "failover_count": int(row["failover_count"] or 0),
+                "failover_count": analysis["failover_by_id"].get(row["id"], 0),
                 "prompt_tokens": int(row["prompt_tokens"] or 0),
                 "completion_tokens": int(row["completion_tokens"] or 0),
                 "total_tokens": int(row["total_tokens"] or 0),
                 "error": row["error"],
                 "created_at": db_to_epoch(row["created_at"]),
+                "attempts": analysis["attempts_by_id"].get(row["id"], []),
             }
             for row in cursor.fetchall()
         ]
@@ -267,5 +387,6 @@ def get_stats(
         "by_provider": by_provider,
         "by_key": by_key,
         "by_user": by_user,
+        "by_attempt": analysis["by_attempt"],
         "recent": recent,
     }

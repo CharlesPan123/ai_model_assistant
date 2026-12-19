@@ -14,6 +14,21 @@ from .providers.registry import ModelCandidate, billing_type_label
 FREE_EXPIRED_MESSAGE = "免费期已过"
 
 
+def count_failovers(attempts: list[dict]) -> int:
+    """统计真正的「切换」次数：只有实际发起过请求且失败、随后又尝试下一家才算一次。
+
+    - status == "error"：真实调用失败；
+    - status == "skipped"（冷却 / 免费期过期）：未发起请求，不算切换；
+    - 最后一次失败后若没有下一个候选可切，也不算一次切换。
+    这样可避免「2 次成功请求却累计 N 次跳过」被误记为切换次数。
+    """
+    return sum(
+        1
+        for index, item in enumerate(attempts)
+        if item.get("status") == "error" and index < len(attempts) - 1
+    )
+
+
 @dataclass
 class RouteResult:
     content: str
@@ -32,7 +47,7 @@ class AllModelsExhaustedError(RuntimeError):
     def __init__(self, message: str, attempts: list[dict]) -> None:
         super().__init__(message)
         self.attempts = attempts
-        self.failover_count = max(0, len(attempts) - 1)
+        self.failover_count = count_failovers(attempts)
 
 
 def _env_float(env: Mapping[str, str], name: str, default: float) -> float:
@@ -183,7 +198,7 @@ class ModelRouter:
                 completion_tokens=int(result.completion_tokens or 0),
                 total_tokens=int(result.total_tokens or 0),
                 attempts=attempts,
-                failover_count=max(0, len(attempts) - 1),
+                failover_count=count_failovers(attempts),
             )
 
         if not self._candidates:

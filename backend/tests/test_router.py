@@ -1,6 +1,6 @@
 import pytest
 
-from ai_model_assistant.model_router import AllModelsExhaustedError, ModelRouter
+from ai_model_assistant.model_router import AllModelsExhaustedError, ModelRouter, count_failovers
 from ai_model_assistant.providers.base import ChatMessage, ChatResult, Provider, ProviderError
 from ai_model_assistant.providers.registry import ModelCandidate
 
@@ -56,6 +56,34 @@ MESSAGES: list[ChatMessage] = [
     {"role": "system", "content": "你是助手"},
     {"role": "user", "content": "你好"},
 ]
+
+
+def test_count_failovers_only_counts_real_errors() -> None:
+    """切换次数只统计真实发起过请求且失败的尝试；skipped（冷却/免费过期）不算切换。"""
+    # 跳过不算切换：这正是截图里 2 次成功请求却累计 18 次的原因
+    assert count_failovers([{"status": "skipped", "error_kind": "cooldown"}, {"status": "success"}]) == 0
+    assert count_failovers([{"status": "skipped", "error_kind": "free_expired"}, {"status": "success"}]) == 0
+    # 真实失败才算切换
+    assert count_failovers([{"status": "error", "error_kind": "quota"}, {"status": "success"}]) == 1
+    assert count_failovers(
+        [
+            {"status": "error", "error_kind": "auth"},
+            {"status": "error", "error_kind": "quota"},
+            {"status": "success"},
+        ]
+    ) == 2
+    # 跳过 + 失败 + 成功混合：只计 1 次
+    assert count_failovers(
+        [
+            {"status": "skipped", "error_kind": "cooldown"},
+            {"status": "error", "error_kind": "quota"},
+            {"status": "success"},
+        ]
+    ) == 1
+    # 全失败：最后一次失败后没有下一个模型可切，故 [error, error] 只算 1 次切换
+    assert count_failovers([{"status": "error"}, {"status": "error"}]) == 1
+    assert count_failovers([{"status": "error"}, {"status": "error"}, {"status": "error"}]) == 2
+    assert count_failovers([]) == 0
 
 
 def test_route_switches_on_quota_error_and_keeps_context() -> None:
@@ -115,7 +143,8 @@ def test_route_skips_expired_free_model() -> None:
     result = router.route(MESSAGES)
 
     assert result.provider == "groq"
-    assert result.failover_count == 1
+    # 免费期过期是跳过（未发起请求），不算切换
+    assert result.failover_count == 0
     assert result.attempts[0]["status"] == "skipped"
     assert result.attempts[0]["error_kind"] == "free_expired"
     assert [key for key, _ in recorder] == [active.key]
@@ -128,7 +157,8 @@ def test_route_skips_expired_free_model() -> None:
     with pytest.raises(AllModelsExhaustedError) as exc_info:
         router.route(MESSAGES)
     assert len(exc_info.value.attempts) == 2
-    assert exc_info.value.failover_count == 1
+    # 两次都是免费期过期跳过，无真实调用失败
+    assert exc_info.value.failover_count == 0
 
 
 def test_route_rate_limit_uses_retry_after_and_recovers_after_cooldown() -> None:

@@ -1,8 +1,109 @@
+import json
+
 import pytest
 
 from ai_model_assistant import api_keys, auth, usage
 from ai_model_assistant.api_keys import ApiKeyError
 from ai_model_assistant.auth import AuthError
+
+
+# ---------- 用量明细重算（纯函数，不依赖 MySQL） ----------
+
+
+def test_analyze_attempts_recomputes_failover_and_attempt_stats() -> None:
+    """从 attempts 明细重算切换次数（修正历史错误口径），并按厂商汇总逐次尝试。"""
+    rows = [
+        {
+            "id": 1,
+            "provider": "groq",
+            "model": "llama-free",
+            "api_key_id": "k1",
+            "user_id": 1,
+            # 历史错误值：9 个 skipped + success 被记成 9 次切换
+            "failover_count": 9,
+            "attempts_json": json.dumps(
+                [
+                    {
+                        "provider": "zhipu",
+                        "provider_name": "智谱 BigModel",
+                        "model": "glm-4-flash",
+                        "status": "skipped",
+                        "error_kind": "cooldown",
+                        "duration_ms": 0,
+                    }
+                ]
+                * 9
+                + [
+                    {
+                        "provider": "groq",
+                        "provider_name": "Groq",
+                        "model": "llama-free",
+                        "status": "success",
+                        "duration_ms": 3400,
+                    }
+                ]
+            ),
+        },
+        {
+            "id": 2,
+            "provider": "groq",
+            "model": "llama-free",
+            "api_key_id": "k1",
+            "user_id": 1,
+            "failover_count": 1,
+            "attempts_json": json.dumps(
+                [
+                    {
+                        "provider": "zhipu",
+                        "provider_name": "智谱 BigModel",
+                        "model": "glm-4-flash",
+                        "status": "error",
+                        "error_kind": "quota",
+                        "duration_ms": 120,
+                    },
+                    {
+                        "provider": "groq",
+                        "provider_name": "Groq",
+                        "model": "llama-free",
+                        "status": "success",
+                        "duration_ms": 6800,
+                    },
+                ]
+            ),
+        },
+    ]
+
+    result = usage.analyze_attempts(rows)
+
+    # 历史 9 次切换被修正为 0（全是跳过），真实失败 1 次保留
+    assert result["failover_by_id"] == {1: 0, 2: 1}
+    assert result["total_failover"] == 1
+    assert result["failover_by_provider"][("groq", "llama-free")] == 1
+    assert result["failover_by_key"]["k1"] == 1
+    assert result["failover_by_user"][1] == 1
+
+    by_attempt = {(x["provider"], x["model"]): x for x in result["by_attempt"]}
+    zhipu = by_attempt[("zhipu", "glm-4-flash")]
+    assert zhipu["attempts"] == 10
+    assert zhipu["skipped"] == 9
+    assert zhipu["error"] == 1
+    assert zhipu["provider_name"] == "智谱 BigModel"
+    groq = by_attempt[("groq", "llama-free")]
+    assert groq["success"] == 2
+    assert groq["avg_duration_ms"] == (3400 + 6800) // 2
+    assert len(result["attempts_by_id"][1]) == 10
+
+
+def test_analyze_attempts_handles_missing_or_broken_json() -> None:
+    """缺失/损坏明细时回退到存储的 failover_count，不丢历史统计。"""
+    rows = [
+        {"id": 1, "provider": "zhipu", "api_key_id": "k1", "user_id": 1, "failover_count": 3, "attempts_json": None},
+        {"id": 2, "provider": "groq", "api_key_id": "k1", "user_id": 1, "failover_count": 1, "attempts_json": "{bad"},
+    ]
+    result = usage.analyze_attempts(rows)
+    assert result["failover_by_id"] == {1: 3, 2: 1}
+    assert result["total_failover"] == 4
+    assert result["by_attempt"] == []
 
 
 # ---------- 用户与登录 ----------
@@ -212,7 +313,8 @@ def test_log_request_and_stats_queries(mysql_conn) -> None:
     assert stats["totals"]["failed"] == 1
     assert stats["totals"]["total_duration_ms"] == 2300
     assert stats["totals"]["avg_duration_ms"] == 767
-    assert stats["totals"]["failover_count"] == 2
+    # 明细重算：首条 success=0；第二条 [error,success]=1；第三条仅 1 次 error 无后续候选=0
+    assert stats["totals"]["failover_count"] == 1
     assert stats["totals"]["total_tokens"] == 180
 
     providers = {(p["provider"], p["model"]): p for p in stats["by_provider"]}
