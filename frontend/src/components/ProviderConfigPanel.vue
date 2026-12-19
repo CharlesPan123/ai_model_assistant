@@ -1,7 +1,7 @@
 <script setup>
 import { computed, onMounted, reactive, ref } from 'vue'
 import { api } from '../api.js'
-import { formatDateTime } from '../utils/format.js'
+import { formatDateTime, toLocalIsoString } from '../utils/format.js'
 
 const providers = ref([])
 const loading = ref(true)
@@ -63,6 +63,21 @@ function closeEdit() {
   if (saving.value) return
   editing.value = null
   editError.value = ''
+}
+
+function setFreeUntilDays(days) {
+  const date = new Date()
+  date.setDate(date.getDate() + days)
+  form.free_until = toLocalIsoString(date)
+}
+
+function setFreeUntilEndOfMonth() {
+  const now = new Date()
+  form.free_until = toLocalIsoString(new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 59))
+}
+
+function clearFreeUntil() {
+  form.free_until = ''
 }
 
 async function save() {
@@ -284,20 +299,58 @@ onMounted(load)
               :disabled="saving"
             />
             <small class="field-hint">
-              可写 <code>模型名@2026-12-31T23:59:59+08:00</code> 为单个模型指定免费截止时间；留空使用默认模型。
+              可写 <code>模型名@2026-12-31T23:59:59+08:00</code> 为单个模型指定免费截止时间（需完整 ISO 时间）；留空使用默认模型。
             </small>
           </label>
 
           <div class="field-grid">
-            <label class="field">
-              <span>免费截止时间（可选）</span>
+            <div class="field">
+              <span>免费截止时间（可选，留空 = 不限）</span>
               <input
                 v-model="form.free_until"
                 type="text"
-                placeholder="如 2026-12-31T23:59:59+08:00"
+                placeholder="留空即可；也可填 2026-12-31T23:59:59+08:00"
                 :disabled="saving"
               />
-            </label>
+              <div class="preset-row">
+                <button
+                  class="preset-btn"
+                  type="button"
+                  :disabled="saving"
+                  @click="setFreeUntilDays(7)"
+                >
+                  7 天后
+                </button>
+                <button
+                  class="preset-btn"
+                  type="button"
+                  :disabled="saving"
+                  @click="setFreeUntilDays(30)"
+                >
+                  30 天后
+                </button>
+                <button
+                  class="preset-btn"
+                  type="button"
+                  :disabled="saving"
+                  @click="setFreeUntilEndOfMonth()"
+                >
+                  本月底
+                </button>
+                <button
+                  class="preset-btn preset-btn-muted"
+                  type="button"
+                  :disabled="saving"
+                  @click="clearFreeUntil"
+                >
+                  清空（不限）
+                </button>
+              </div>
+              <small class="field-hint">
+                免费截止时间不是必填，也不能从厂商接口自动获知。留空即可；模型额度用完、限时结束或 Key
+                失效时后端会自动跳过并切换下一个模型。快捷按钮仅用于在已知试用期时自动生成 ISO 时间。
+              </small>
+            </div>
             <label class="field">
               <span>优先级（0-9999，越小越靠前）</span>
               <input

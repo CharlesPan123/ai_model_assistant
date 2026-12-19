@@ -150,6 +150,36 @@ code {
   line-height: 1.6;
 }
 
+.preset-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.preset-btn {
+  padding: 4px 9px;
+  color: var(--primary-dark);
+  font-size: 12px;
+  background: #eff6ff;
+  border: 1px solid #bfdbfe;
+  border-radius: 6px;
+  transition: background 0.15s ease;
+}
+
+.preset-btn:hover:not(:disabled) {
+  background: #dbeafe;
+}
+
+.preset-btn-muted {
+  color: #475569;
+  background: #f8fafc;
+  border-color: #cbd5e1;
+}
+
+.preset-btn-muted:hover:not(:disabled) {
+  background: #f1f5f9;
+}
+
 .field-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));

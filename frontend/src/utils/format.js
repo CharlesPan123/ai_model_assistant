@@ -1,5 +1,17 @@
 const pad = (value) => String(value).padStart(2, '0')
 
+export function toLocalIsoString(date = new Date()) {
+  if (!(date instanceof Date) || Number.isNaN(date.getTime())) return ''
+  const offsetMinutes = -date.getTimezoneOffset()
+  const sign = offsetMinutes >= 0 ? '+' : '-'
+  const absOffset = Math.abs(offsetMinutes)
+  const offsetHours = pad(Math.floor(absOffset / 60))
+  const offsetRemainingMinutes = pad(absOffset % 60)
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(
+    date.getHours()
+  )}:${pad(date.getMinutes())}:${pad(date.getSeconds())}${sign}${offsetHours}:${offsetRemainingMinutes}`
+}
+
 export function formatDateTime(epochSeconds) {
   if (!epochSeconds) return '—'
   const date = new Date(epochSeconds * 1000)
