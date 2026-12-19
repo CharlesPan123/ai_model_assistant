@@ -16,7 +16,7 @@ RUN npm run build
 
 
 # ---------- 阶段 2：Nginx 静态资源镜像（供 deploy/docker-compose.yml 使用 target: nginx） ----------
-FROM nginx:1.27-alpine AS nginx
+FROM nginx:alpine AS nginx
 
 COPY --from=frontend-builder /build/frontend/dist /usr/share/nginx/html
 
