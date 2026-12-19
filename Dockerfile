@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 
 # ---------- 阶段 1：构建前端（Vue 3 + Vite） ----------
-FROM node:20-alpine AS frontend-builder
+FROM node:22-alpine AS frontend-builder
 
 ARG NPM_REGISTRY=https://registry.npmjs.org
 
