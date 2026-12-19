@@ -180,6 +180,7 @@ onMounted(load)
             <td>
               <div class="strong-cell">{{ item.name }}</div>
               <code class="muted-code">{{ item.id }}</code>
+              <span v-if="item.note" class="config-flag" :title="item.note">特殊配置</span>
             </td>
             <td>
               <span :class="['badge', statusOf(item).cls]">{{ statusOf(item).label }}</span>
@@ -247,6 +248,11 @@ onMounted(load)
           默认接口：<code>{{ editing.default_base_url }}</code><br />
           默认模型：<code>{{ editing.default_models.join(', ') }}</code>
         </p>
+
+        <div v-if="editing.note" class="config-note">
+          <strong>配置提醒</strong>
+          <span>{{ editing.note }}</span>
+        </div>
 
         <form @submit.prevent="save">
           <label class="field">

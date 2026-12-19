@@ -11,7 +11,7 @@ from ai_model_assistant.providers.registry import (
 )
 
 
-def test_provider_defs_cover_seven_providers() -> None:
+def test_provider_defs_cover_builtin_providers() -> None:
     assert [d.id for d in PROVIDER_DEFS] == [
         "zhipu",
         "deepseek",
@@ -20,8 +20,33 @@ def test_provider_defs_cover_seven_providers() -> None:
         "groq",
         "openrouter",
         "gemini",
+        "nvidia",
+        "modelscope",
+        "spark",
+        "qianfan",
+        "cloudflare",
+        "sambanova",
+        "kilo",
+        "cohere",
+        "requesty",
+        "typhoon",
+        "moark",
+        "gonka",
+        "meganova",
+        "sealion",
+        "sensenova",
+        "volcengine",
+        "tencent_tokenhub",
     ]
     assert get_provider_def("ZHIPU").name == "智谱 BigModel"
+    assert get_provider_def("NVIDIA").name == "NVIDIA NIM"
+    assert get_provider_def("cloudflare").default_models == (
+        "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+    )
+    assert "account_id" in get_provider_def("cloudflare").note
+    assert get_provider_def("qianfan").note
+    assert get_provider_def("volcengine").note
+    assert "2026-12-31" in get_provider_def("tencent_tokenhub").note
     assert get_provider_def("unknown") is None
 
 

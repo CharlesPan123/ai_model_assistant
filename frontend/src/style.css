@@ -501,6 +501,38 @@ code {
   flex-shrink: 0;
 }
 
+.config-note {
+  display: flex;
+  gap: 10px;
+  padding: 10px 14px;
+  margin-bottom: 16px;
+  color: #92400e;
+  font-size: 13px;
+  line-height: 1.65;
+  background: #fffbeb;
+  border: 1px solid #fcd34d;
+  border-radius: 10px;
+}
+
+.config-note strong {
+  color: #b45309;
+  flex-shrink: 0;
+}
+
+.config-flag {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 7px;
+  font-size: 11px;
+  line-height: 1.5;
+  color: #b45309;
+  background: #fef3c7;
+  border: 1px solid #fcd34d;
+  border-radius: 999px;
+  vertical-align: middle;
+  cursor: help;
+}
+
 .section-title {
   margin: 24px 0 10px;
   font-size: 14.5px;

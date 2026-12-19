@@ -7,7 +7,7 @@ AI 模型助手全栈项目：登录注册 + 后台管理，签发项目专属 A
 - **账号体系**：用户名 + 密码注册登录；第一个注册的用户自动成为管理员，普通用户只能看自己的 Key 和统计，管理员可查看全部用户
 - **API Key 管理**：类似 BigModel 后台的 Key 列表（名称 / Key ID / 脱敏 Key / 创建时间 / 上次使用时间 / 所属人 / 删除），完整 Key 仅在创建时显示一次
 - **后台配置厂商 API Key**：管理员登录后在「厂商 API Key 配置」页面填写各厂商的 API Key、模型列表、免费截止时间、接口地址与优先级；密钥加密保存到 MySQL（Fernet 对称加密，仅展示末四位），保存后立即生效，**无需写进 `.env`，也无需重启服务**
-- **免费模型聚合与自动切换**：支持智谱 BigModel、DeepSeek、硅基流动 SiliconFlow、通义千问 DashScope、Groq、OpenRouter、Google Gemini（统一 OpenAI 兼容适配，已填写 API Key 且启用的厂商才参与路由）
+- **免费模型聚合与自动切换**：内置智谱 BigModel、DeepSeek、硅基流动 SiliconFlow、通义千问 DashScope、Groq、OpenRouter、Google Gemini、NVIDIA NIM、魔搭 ModelScope、讯飞星火 Spark、百度千帆、Cloudflare Workers AI、SambaNova Cloud、Kilo Gateway、Cohere Trial、Requesty、Typhoon、模力方舟 Moark、Gonka Broker、MegaNova AI、SEA-LION、商汤 SenseNova、火山方舟 Volcengine Ark、腾讯云 TokenHub 共 24 家厂商（统一 OpenAI 兼容适配，已填写 API Key 且启用的厂商才参与路由）
   - 模型免费期已过（可配置截止时间）或接口报错（限流 / 额度耗尽 / 余额不足 / 密钥失效 / 网络异常等）时自动切换到下一个免费模型
   - 切换时携带同一份完整对话上下文，新厂商可以接着上文继续回答
   - 直到所有已接入的免费模型都在冷却 / 过期，返回明确错误并在冷却结束后自动恢复
@@ -159,7 +159,42 @@ print(resp.choices[0].message.content)
 | `groq` | Groq | `https://api.groq.com/openai/v1` | `llama-3.3-70b-versatile` | 50 |
 | `openrouter` | OpenRouter | `https://openrouter.ai/api/v1` | `meta-llama/llama-3.3-70b-instruct:free` | 60 |
 | `gemini` | Google Gemini | `https://generativelanguage.googleapis.com/v1beta/openai` | `gemini-2.0-flash` | 70 |
+| `nvidia` | NVIDIA NIM | `https://integrate.api.nvidia.com/v1` | `meta/llama-3.3-70b-instruct` | 80 |
+| `modelscope` | 魔搭 ModelScope | `https://api-inference.modelscope.cn/v1` | `Qwen/Qwen2.5-7B-Instruct` | 90 |
+| `spark` | 讯飞星火 Spark | `https://spark-api-open.xf-yun.com/v1` | `lite` | 100 |
+| `qianfan` | 百度千帆 | `https://qianfan.baidubce.com/v2` | `ernie-speed-128k` | 110 |
+| `cloudflare` | Cloudflare Workers AI | `https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1` | `@cf/meta/llama-3.3-70b-instruct-fp8-fast` | 120 |
+| `sambanova` | SambaNova Cloud | `https://api.sambanova.ai/v1` | `gpt-oss-120b` | 130 |
+| `kilo` | Kilo Gateway | `https://ai-gateway.kilo.ai/api/v1` | `kilo-auto/free` | 140 |
+| `cohere` | Cohere Trial | `https://api.cohere.ai/compatibility/v1` | `command-a-03-2025` | 150 |
+| `requesty` | Requesty | `https://router.requesty.ai/v1` | `google/gemma-4-31b-it` | 160 |
+| `typhoon` | Typhoon (SCB 10X) | `https://api.opentyphoon.ai/v1` | `typhoon-v2.5-30b-a3b-instruct` | 170 |
+| `moark` | 模力方舟 Moark | `https://api.moark.com/v1` | `DeepSeek-V4.1-Flash-1214` | 180 |
+| `gonka` | Gonka Broker | `https://proxy.gonkabroker.com/v1` | `MiniMaxAI/MiniMax-M2.7` | 190 |
+| `meganova` | MegaNova AI | `https://api.meganova.ai/v1` | `meganova-ai/manta-mini-1.0` | 200 |
+| `sealion` | SEA-LION (AI Singapore) | `https://api.sea-lion.ai/v1` | `aisingapore/Qwen-SEA-LION-v4.5-27B-IT` | 210 |
+| `sensenova` | 商汤 SenseNova | `https://token.sensenova.cn/v1` | `sensenova-6.8-flash-lite` | 220 |
+| `volcengine` | 火山方舟 Volcengine Ark | `https://ark.cn-beijing.volces.com/api/v3` | `doubao-lite-32k` | 230 |
+| `tencent_tokenhub` | 腾讯云 TokenHub | `https://tokenhub.tencentmaas.com/v1` | `hy4-flash` | 240 |
 
+- **特殊配置提醒**（会在后台配置列表显示「特殊配置」标记，打开配置弹窗时以醒目横幅提醒）：
+  - **Cloudflare Workers AI**：接口地址包含占位符，必须把 `{account_id}` 替换为 Cloudflare 账户 ID 后才能保存，否则后端会拒绝保存并提示替换占位符
+  - **讯飞星火 Spark**：需先在讯飞控制台开通对应版本，API Key 填该版本的 APIPassword，免费模型名为 `lite`
+  - **百度千帆**：需实名认证；仅 ERNIE-Speed / Lite / Tiny 系列长期免费，其他模型为限时赠送额度
+  - **魔搭 ModelScope**：需手机号并绑定阿里云账号，免费额度按每日魔粒计算
+  - **Google Gemini**：OpenAI 兼容地址为 `/v1beta/openai`，不要填成原生 `/v1beta`
+  - **DeepSeek**：官方 API 已改为付费，建议设置免费截止时间或仅作兜底
+  - **SambaNova / Kilo Gateway**：免费层限流较严（分别约 20 RPM/20 RPD、200 次/小时/IP）
+  - **Cohere Trial**：每月共 1000 次调用、约 20 RPM，仅限评估测试，不可用于生产或商业用途
+  - **Requesty**：未充值组织免费模型合计约 200 次/天、20 RPM；免费名单会变动；部分模型会记录提示词或用于训练，勿发送敏感数据
+  - **Typhoon**：永久免费研究展示 API，主打泰语/英语；调用数据会用于改进模型，生产用途请走官方推荐合作方
+  - **模力方舟 Moark**：Gitee 账号登录并完成开发者认证；每账号每天共 100 次免费调用（所有模型合计），超限返回 400，模型 ID 以模型广场为准
+  - **Gonka Broker**：每月至少 100 万 Tokens（每月 1 日重置、不结转），注册可能要求手机号验证，额度用完即报错
+  - **MegaNova AI**：免绑卡，免费模型每个 50 次/天、60 RPM；偏角色扮演/开源模型，平台对输入内容有较宽授权，勿发送敏感信息
+  - **SEA-LION**：免费试验 Key 约 10 RPM、需 Google 登录，仅限概念验证，不保证可用性或有效期，主攻东南亚语言
+  - **商汤 SenseNova**：公测期免费（约每模型 1500 次/5 小时，以控制台为准），需手机号及实名认证，公测结束或额度规则可能调整
+  - **火山方舟 Volcengine Ark**：需手机号 + 实名认证；Doubao-Lite 据活动长期免费但约 2 QPS，其他模型多为一次性或每日签到额度；默认可能产生后付费，请先开启「安心体验」并确认免费状态，也可把模型改填 `ep-` 开头的接入点 ID
+  - **腾讯云 TokenHub**：**限时**新人福利（活动截至 2026-12-31，非长期免费），每个语言模型 100 万 Tokens、领取后有效期最长 1 年，需腾讯云实名认证，额度用尽后未开后付费会自动停止
 - **模型列表**：逗号分隔，留空使用默认模型；支持 `模型名@2026-12-31T23:59:59+08:00` 为单个模型设置免费截止时间
 - **免费截止时间**：ISO 8601 格式（如 `2026-12-31T23:59:59+08:00`），过期后该厂商所有模型自动跳过
 - **优先级**：`0-9999` 的整数，数字越小越靠前；相同优先级按上表内置顺序

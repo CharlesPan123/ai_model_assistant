@@ -37,7 +37,7 @@ backend/
 │       ├── __init__.py
 │       ├── base.py               # Provider 抽象与 ProviderError
 │       ├── openai_compat.py      # OpenAI 兼容调用与错误分类
-│       └── registry.py           # 7 个免费厂商定义、默认地址/模型与配置解析
+│       └── registry.py           # 24 个免费厂商定义、默认地址/模型与配置解析
 └── tests/                        # pytest 测试（使用独立的 ai_model_assistant_test 库）
 ```
 
@@ -91,7 +91,7 @@ python -m ai_model_assistant.server
 
 厂商 API Key 等配置保存在 MySQL `provider_configs` 表中，由管理员登录后台后在「厂商 API Key 配置」页面填写：
 
-- 读取：`GET /api/provider-configs`（管理员），返回全部 7 家厂商的配置信息，API Key 只返回 `has_key` 与末四位脱敏值
+- 读取：`GET /api/provider-configs`（管理员），返回全部 24 家厂商的配置信息，API Key 只返回 `has_key` 与末四位脱敏值
 - 保存：`PUT /api/provider-configs/<厂商>`（管理员），可提交 `api_key`、`models`、`free_until`、`base_url`、`priority`、`enabled`、`clear_api_key`；`api_key` 留空表示保持原密钥，`clear_api_key: true` 表示清除
 - 清除：`DELETE /api/provider-configs/<厂商>`（管理员）
 - 保存/清除后服务会立即从数据库重新加载候选模型并替换路由器，无需重启
@@ -102,7 +102,7 @@ python -m ai_model_assistant.server
 - 加密密钥文件默认是 `backend/data/secret.key`，首次保存配置时自动生成（已 gitignore），也可通过 `AI_SECRET_KEY_FILE` 环境变量指定路径；请妥善备份，丢失后无法解密已保存的密钥
 - 任何接口都不会回传厂商 API Key 明文，前端只显示末四位
 
-支持 7 家 OpenAI 兼容协议的免费模型厂商：
+支持 24 家 OpenAI 兼容协议的免费模型厂商：
 
 | 厂商标识 | 显示名称 | 默认接口地址 | 默认模型 | 默认优先级 |
 | --- | --- | --- | --- | --- |
@@ -113,6 +113,36 @@ python -m ai_model_assistant.server
 | `groq` | Groq | `https://api.groq.com/openai/v1` | `llama-3.3-70b-versatile` | 50 |
 | `openrouter` | OpenRouter | `https://openrouter.ai/api/v1` | `meta-llama/llama-3.3-70b-instruct:free` | 60 |
 | `gemini` | Google Gemini | `https://generativelanguage.googleapis.com/v1beta/openai` | `gemini-2.0-flash` | 70 |
+| `nvidia` | NVIDIA NIM | `https://integrate.api.nvidia.com/v1` | `meta/llama-3.3-70b-instruct` | 80 |
+| `modelscope` | 魔搭 ModelScope | `https://api-inference.modelscope.cn/v1` | `Qwen/Qwen2.5-7B-Instruct` | 90 |
+| `spark` | 讯飞星火 Spark | `https://spark-api-open.xf-yun.com/v1` | `lite` | 100 |
+| `qianfan` | 百度千帆 | `https://qianfan.baidubce.com/v2` | `ernie-speed-128k` | 110 |
+| `cloudflare` | Cloudflare Workers AI | `https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1` | `@cf/meta/llama-3.3-70b-instruct-fp8-fast` | 120 |
+| `sambanova` | SambaNova Cloud | `https://api.sambanova.ai/v1` | `gpt-oss-120b` | 130 |
+| `kilo` | Kilo Gateway | `https://ai-gateway.kilo.ai/api/v1` | `kilo-auto/free` | 140 |
+| `cohere` | Cohere Trial | `https://api.cohere.ai/compatibility/v1` | `command-a-03-2025` | 150 |
+| `requesty` | Requesty | `https://router.requesty.ai/v1` | `google/gemma-4-31b-it` | 160 |
+| `typhoon` | Typhoon (SCB 10X) | `https://api.opentyphoon.ai/v1` | `typhoon-v2.5-30b-a3b-instruct` | 170 |
+| `moark` | 模力方舟 Moark | `https://api.moark.com/v1` | `DeepSeek-V4.1-Flash-1214` | 180 |
+| `gonka` | Gonka Broker | `https://proxy.gonkabroker.com/v1` | `MiniMaxAI/MiniMax-M2.7` | 190 |
+| `meganova` | MegaNova AI | `https://api.meganova.ai/v1` | `meganova-ai/manta-mini-1.0` | 200 |
+| `sealion` | SEA-LION (AI Singapore) | `https://api.sea-lion.ai/v1` | `aisingapore/Qwen-SEA-LION-v4.5-27B-IT` | 210 |
+| `sensenova` | 商汤 SenseNova | `https://token.sensenova.cn/v1` | `sensenova-6.8-flash-lite` | 220 |
+| `volcengine` | 火山方舟 Volcengine Ark | `https://ark.cn-beijing.volces.com/api/v3` | `doubao-lite-32k` | 230 |
+| `tencent_tokenhub` | 腾讯云 TokenHub | `https://tokenhub.tencentmaas.com/v1` | `hy4-flash` | 240 |
+
+- `note`：只读的厂商特殊配置提醒，随厂商定义返回（配置页在列表显示「特殊配置」标记、在编辑弹窗显示醒目提醒横幅）
+- `cloudflare`：接口地址包含占位符，保存时若仍包含 `{account_id}` 会被拒绝，必须先替换为实际账户 ID
+- `cohere`：免费试用 Key 每月 1000 次、仅限评估测试，不可生产/商用
+- `requesty`：免费模型约 200 次/天、20 RPM，名单会变动，部分模型记录提示词或用于训练
+- `typhoon`：永久免费研究展示 API，主打泰语/英语，调用数据用于改进模型
+- `moark`：需 Gitee 登录及开发者认证，每天共 100 次免费调用（所有模型合计）
+- `gonka`：每月至少 100 万 Tokens、每月 1 日重置，可能需手机号验证
+- `meganova`：免绑卡，每个免费模型 50 次/天，输入内容授权范围较宽，勿发敏感信息
+- `sealion`：概念验证 Key（约 10 RPM、需 Google 登录），不保证可用性或有效期
+- `sensenova`：公测期免费（约每模型 1500 次/5 小时），需手机号及实名认证
+- `volcengine`：需实名；Doubao-Lite 据活动长期免费但约 2 QPS，务必开启「安心体验」防止后付费，模型可改填 `ep-` 接入点 ID
+- `tencent_tokenhub`：限时新人福利（截至 2026-12-31），每个语言模型 100 万 Tokens，需实名认证，非长期免费
 
 字段规则：
 

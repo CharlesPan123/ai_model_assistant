@@ -49,9 +49,9 @@ def test_upsert_encrypts_key_and_masks_it(mysql_conn) -> None:
     assert row["api_key_cipher"].startswith("gAAAA")
     assert row["api_key_last4"] == "abcd"
 
-    # 读取配置列表：包含全部 7 个内置厂商，只有 zhipu 已配置
+    # 读取配置列表：包含全部 24 个内置厂商，只有 zhipu 已配置
     items = provider_configs.list_admin_configs(mysql_conn)
-    assert len(items) == 7
+    assert len(items) == 24
     by_id = {i["id"]: i for i in items}
     assert by_id["zhipu"]["has_key"] is True
     assert by_id["zhipu"]["api_key_masked"] == "••••abcd"
@@ -116,6 +116,8 @@ def test_update_keeps_key_unless_cleared(mysql_conn) -> None:
         ("zhipu", {"api_key": "k", "priority": -1}, "优先级"),
         ("zhipu", {"api_key": "k", "enabled": "maybe"}, "启用状态"),
         ("zhipu", {"api_key": "k", "models": "x" * 1001}, "模型列表"),
+        ("cloudflare", {"api_key": "k"}, "占位符"),
+        ("spark", {"api_key": "k", "models": "lite", "free_until": "bad"}, "免费截止时间"),
     ],
 )
 def test_upsert_validation_errors(mysql_conn, provider, payload, fragment) -> None:
@@ -210,15 +212,20 @@ def test_provider_config_endpoints_admin_only_and_reload_router(config_server, m
         status, payload = bob.request(method, path, body)
         assert status == 403, (method, path, status, payload)
 
-    # 管理员初始看到全部 7 个厂商，均未配置密钥
+    # 管理员初始看到全部 24 个厂商，均未配置密钥
     status, payload = admin.request("GET", "/api/provider-configs")
     assert status == 200
     providers = {p["id"]: p for p in payload["providers"]}
-    assert len(providers) == 7
+    assert len(providers) == 24
     assert all(p["has_key"] is False for p in providers.values())
     assert providers["zhipu"]["name"] == "智谱 BigModel"
     assert providers["zhipu"]["default_models"] == ["glm-4-flash"]
     assert providers["zhipu"]["has_key"] is False
+    # 特殊配置提醒随厂商定义一起返回，供后台配置页显著标记
+    assert "account_id" in providers["cloudflare"]["note"]
+    assert "APIPassword" in providers["spark"]["note"]
+    assert "100 次" in providers["moark"]["note"]
+    assert "限时" in providers["tencent_tokenhub"]["note"]
 
     # 保存智谱配置：密钥加密入库，只回传脱敏信息，路由立即加载该模型
     status, payload = admin.request(
@@ -289,7 +296,7 @@ def test_provider_config_endpoints_admin_only_and_reload_router(config_server, m
     status, payload = admin.request("GET", "/api/providers")
     assert status == 200
     assert payload["total"] == 2 and payload["available"] == 2
-    assert len(payload["known_providers"]) == 7
+    assert len(payload["known_providers"]) == 24
 
     # 清除智谱配置 → 路由立即移除该模型
     status, payload = admin.request("DELETE", "/api/provider-configs/zhipu")

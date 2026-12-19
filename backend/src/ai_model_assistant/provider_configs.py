@@ -63,6 +63,7 @@ def _item_from_row(definition, row: dict | None) -> dict:
     return {
         "id": definition.id,
         "name": definition.name,
+        "note": definition.note,
         "default_base_url": definition.default_base_url,
         "default_models": list(definition.default_models),
         "default_priority": definition.default_priority,
@@ -149,6 +150,11 @@ def upsert_config(
         raise ProviderConfigError(f"接口地址不能超过 {MAX_BASE_URL_LENGTH} 个字符")
     if base_url and not base_url.lower().startswith(("http://", "https://")):
         raise ProviderConfigError("接口地址需以 http:// 或 https:// 开头")
+    effective_base_url = base_url or definition.default_base_url
+    if "{" in effective_base_url or "}" in effective_base_url:
+        raise ProviderConfigError(
+            "接口地址仍包含 {account_id} 之类的占位符，请替换为实际地址后再保存"
+        )
 
     free_until = payload.get("free_until", current.get("free_until", ""))
     if free_until is None:
