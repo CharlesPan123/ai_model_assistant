@@ -433,9 +433,11 @@ onMounted(load)
                 <span class="muted">{{ fetchedModels.filter((m) => m.selected).length }} / {{ fetchedModels.length }} 已选</span>
               </div>
               <div class="fetched-models-list">
-                <label v-for="item in fetchedModels" :key="item.id" class="fetched-model-row">
-                  <input v-model="item.selected" type="checkbox" />
-                  <code class="fetched-model-id">{{ item.id }}</code>
+                <div v-for="item in fetchedModels" :key="item.id" class="fetched-model-row">
+                  <label class="fetched-model-check">
+                    <input v-model="item.selected" type="checkbox" />
+                  </label>
+                  <code class="fetched-model-id" :title="item.id">{{ item.id }}</code>
                   <span v-if="item.auto" class="badge" :class="billingBadgeClass[item.billing_type]">
                     {{ item.billing_label }}（自动）
                   </span>
@@ -449,7 +451,7 @@ onMounted(load)
                     <option value="credit">积分模型</option>
                     <option value="paid">付费模型</option>
                   </select>
-                </label>
+                </div>
               </div>
               <button class="primary-btn" type="button" @click="applyFetchedModels">
                 填入模型列表
