@@ -1,4 +1,4 @@
-# Nginx 反向代理部署（推荐）：应用容器不直接对外暴露端口，统一由 Nginx 80 端口转发。
+# Nginx 反向代理部署（推荐）：应用容器不直接对外暴露端口，Nginx 直接托管前端静态页面，并把 /api、/v1 转发到应用容器。
 #
 # 使用前确认仓库根目录的 backend/.env 中已配置 MySQL 连接（参考 backend/.env.example），然后：
 #   cd deploy
@@ -48,7 +48,15 @@ services:
       start_period: 15s
 
   nginx:
-    image: nginx:1.27-alpine
+    build:
+      context: ..
+      dockerfile: Dockerfile
+      target: nginx
+      args:
+        # 网络受限时可改为镜像源，例如：
+        #   NPM_REGISTRY=https://registry.npmmirror.com
+        NPM_REGISTRY: ${NPM_REGISTRY:-https://registry.npmjs.org}
+    image: ai-model-assistant-nginx:latest
     container_name: ai-model-assistant-nginx
     restart: unless-stopped
     ports:

@@ -26,7 +26,7 @@ ai_model_assistant/
 ├── docker-compose.with-mysql.yml         # 可选：叠加一个容器内 MySQL 8.0
 ├── deploy/                               # Nginx 反向代理部署
 │   ├── docker-compose.yml                # 应用（不直接暴露端口）+ Nginx 容器
-│   ├── nginx.docker.conf                 # 容器内 Nginx 配置（转发到 ai-model-assistant:8000）
+│   ├── nginx.docker.conf                 # 容器内 Nginx 配置（托管前端静态页面并代理 /api、/v1）
 │   └── nginx.conf.example                # 宿主机 Nginx 配置示例（转发到 127.0.0.1:8000）
 ├── README.md
 ├── backend/                              # Python 后端项目（MySQL + 标准库 HTTP 服务）
@@ -248,7 +248,7 @@ docker compose -f docker-compose.yml -f docker-compose.with-mysql.yml up -d --bu
 
 ### 方式三：Nginx 反向代理（推荐生产使用）
 
-`deploy/` 目录提供带 Nginx 的部署编排：应用容器只在 Docker 内部网络暴露 `8000`，由 Nginx 容器统一接收外部 HTTP 请求并反向代理到应用。对外端口默认映射为 **18080**，避免与常见的 80 / 443 / 8080 等其他服务冲突。
+`deploy/` 目录提供带 Nginx 的部署编排：应用容器只在 Docker 内部网络暴露 `8000`，Nginx 容器由根目录 `Dockerfile` 的 `nginx` 阶段构建（内置前端构建产物 `/usr/share/nginx/html`），直接托管前端静态页面，并把 `/api/*` 与 `/v1/*` 反向代理到应用容器。对外端口默认映射为 **18080**，避免与常见的 80 / 443 / 8080 等其他服务冲突。
 
 ```powershell
 cd D:\py_workspace\ai_model_assistant\deploy
@@ -264,9 +264,9 @@ docker compose ps
 docker compose logs -f nginx
 ```
 
-启动后访问 http://127.0.0.1:18080 （或 `http://服务器IP:18080`）。前端静态页面、`/api/*` 管理接口和 `/v1/*` OpenAI 兼容接口都走同一个 Nginx 入口。
+启动后访问 http://127.0.0.1:18080 （或 `http://服务器IP:18080`）。前端静态页面由 Nginx 直接返回，`/api/*` 管理接口和 `/v1/*` OpenAI 兼容接口经 Nginx 代理到应用，统一走同一个入口。
 
-- Nginx 配置：`deploy/nginx.docker.conf`（已挂载到容器 `/etc/nginx/conf.d/default.conf`），开启 `resolver 127.0.0.11` 动态解析应用容器名，应用容器重建后无需重启 Nginx
+- Nginx 配置：`deploy/nginx.docker.conf`（已挂载到容器 `/etc/nginx/conf.d/default.conf`），配置 `root /usr/share/nginx/html`、SPA `try_files` 回退、`/api/` 与 `/v1/` 代理，以及 `resolver 127.0.0.11` 动态解析应用容器名，应用容器重建后无需重启 Nginx
 - 若想同时启动容器内 MySQL 8.0（不连接现有 MySQL），在仓库根目录执行：
   ```powershell
   cd D:\py_workspace\ai_model_assistant

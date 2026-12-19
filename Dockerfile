@@ -15,7 +15,13 @@ COPY frontend/ ./
 RUN npm run build
 
 
-# ---------- 阶段 2：Python 后端运行时（同时托管前端静态页面） ----------
+# ---------- 阶段 2：Nginx 静态资源镜像（供 deploy/docker-compose.yml 使用 target: nginx） ----------
+FROM nginx:1.27-alpine AS nginx
+
+COPY --from=frontend-builder /build/frontend/dist /usr/share/nginx/html
+
+
+# ---------- 阶段 3：Python 后端运行时（同时托管前端静态页面） ----------
 FROM python:3.12-slim AS runtime
 
 ARG PIP_INDEX_URL=https://pypi.org/simple
