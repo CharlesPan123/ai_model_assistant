@@ -371,3 +371,133 @@ def test_route_hooks_report_each_provider_attempt_and_cache_hit() -> None:
         ("start", c2.key, False),
         ("finish", f"handle-{c2.key}", c2.key, "success", False),
     ]
+
+
+# ---------- 三件套优化：厂商级熔断 / 冷却持久化 / 可调超时 ----------
+
+
+def test_quota_failure_circuit_breaks_same_provider_models() -> None:
+    """quota 失败后同厂商其他模型一并熔断（skipped），只有跨厂商候选才被真实调用。"""
+    clock = FakeClock()
+    c1 = make_candidate("zhipu", "glm-4.5")
+    c2 = make_candidate("zhipu", "glm-5.3")
+    c3 = make_candidate("deepseek", "deepseek-chat")
+    called: list[str] = []
+    factory_calls: list[ModelCandidate] = []
+
+    def factory(candidate: ModelCandidate) -> Provider:
+        factory_calls.append(candidate)
+        if candidate.key == c1.key:
+            return ScriptedProvider(candidate, [ProviderError("额度耗尽", kind="quota")], called)
+        return ScriptedProvider(candidate, ["ok"], called)
+
+    router = ModelRouter(
+        [c1, c2, c3],
+        provider_factory=factory,
+        clock=clock,
+        exhausted_cooldown=1800.0,
+    )
+    result = router.route(MESSAGES)
+
+    # 只有第一个 zhipu 被真实调用并失败；同厂商第二个被熔断跳过；deepseek 成功
+    assert [c[0] for c in called] == [c1.key, c3.key]
+    assert result.provider == "deepseek"
+    statuses = {a["model"]: a["status"] for a in result.attempts}
+    assert statuses[c2.model] == "skipped"
+    assert result.attempts[1]["error_kind"] == "quota"  # 熔断原因可追溯
+
+
+def test_auth_failure_also_circuit_breaks() -> None:
+    """auth 与 quota 同属账户级故障，一样熔断同厂商模型。"""
+    clock = FakeClock()
+    c1 = make_candidate("zhipu", "glm-4.5")
+    c2 = make_candidate("zhipu", "glm-5.3")
+    c3 = make_candidate("deepseek", "deepseek-chat")
+    called: list = []
+
+    def factory(candidate: ModelCandidate) -> Provider:
+        if candidate.key == c1.key:
+            return ScriptedProvider(candidate, [ProviderError("密钥无效", kind="auth")], called)
+        return ScriptedProvider(candidate, ["ok"], called)
+
+    router = ModelRouter([c1, c2, c3], provider_factory=factory, clock=clock)
+    result = router.route(MESSAGES)
+    assert [c[0] for c in called] == [c1.key, c3.key]
+    assert [a["status"] for a in result.attempts] == ["error", "skipped", "success"]
+
+
+def test_server_error_does_not_circuit_break() -> None:
+    """普通 server 错误不是账户级故障，不应熔断同厂商其他模型。"""
+    clock = FakeClock()
+    c1 = make_candidate("zhipu", "glm-4.5")
+    c2 = make_candidate("zhipu", "glm-5.3")
+    called: list[str] = []
+
+    def factory(candidate: ModelCandidate) -> Provider:
+        if candidate.key == c1.key:
+            return ScriptedProvider(candidate, [ProviderError("500", kind="server")], called)
+        return ScriptedProvider(candidate, ["ok"], called)
+
+    router = ModelRouter([c1, c2], provider_factory=factory, clock=clock)
+    result = router.route(MESSAGES)
+    assert [c[0] for c in called] == [c1.key, c2.key]  # 两个都真实调用
+    assert result.provider == "zhipu"
+
+
+def test_cooldowns_export_import_across_routers() -> None:
+    """冷却状态可导出并导入到新 router（模拟新进程），使其跳过冷却中的模型。"""
+    clock = FakeClock()
+    c1 = make_candidate("zhipu", "glm-4.5")
+    c2 = make_candidate("deepseek", "deepseek-chat")
+    called: list[str] = []
+
+    def factory(candidate: ModelCandidate) -> Provider:
+        if candidate.key == c1.key:
+            return ScriptedProvider(candidate, [ProviderError("限流", kind="rate_limit")], called)
+        return ScriptedProvider(candidate, ["ok"], called)
+
+    router = ModelRouter([c1, c2], provider_factory=factory, clock=clock)
+    router.route(MESSAGES)
+    exported = router.export_cooldowns()
+    assert c1.key in exported
+    assert c2.key not in exported
+
+    # 新进程：无内存状态，导入持久化冷却后应跳过 c1
+    called.clear()
+    router2 = ModelRouter(
+        [c1, c2],
+        provider_factory=lambda c: ScriptedProvider(c, ["ok"], called),
+        clock=clock,
+    )
+    router2.apply_cooldowns(exported)
+    result = router2.route(MESSAGES)
+    assert [c[0] for c in called] == [c2.key]
+    assert result.attempts[0]["status"] == "skipped"
+
+
+def test_expired_cooldown_not_imported() -> None:
+    """已过期的持久化冷却不导入，避免永久跳过。"""
+    clock = FakeClock()
+    c1 = make_candidate("zhipu", "glm-4.5")
+    called: list[str] = []
+    router = ModelRouter(
+        [c1],
+        provider_factory=lambda c: ScriptedProvider(c, ["ok"], called),
+        clock=clock,
+    )
+    router.apply_cooldowns({c1.key: {"cooldown_until": clock.now - 10, "last_error_kind": "quota"}})
+    result = router.route(MESSAGES)
+    assert [c[0] for c in called] == [c1.key]  # 未被跳过，正常调用
+
+
+def test_build_router_reads_timeout_env() -> None:
+    """build_router 从环境变量读取 AI_CHAT_TIMEOUT_SECONDS 并传给默认 provider 工厂。"""
+    from ai_model_assistant.model_router import build_router
+
+    candidates = [make_candidate("zhipu", "glm-4.5")]
+    router = build_router(candidates, env={"AI_CHAT_TIMEOUT_SECONDS": "7.5"})
+    assert router.request_timeout == 7.5
+
+    # 默认值 60
+    router_default = build_router(candidates, env={})
+    assert router_default.request_timeout == 60.0
