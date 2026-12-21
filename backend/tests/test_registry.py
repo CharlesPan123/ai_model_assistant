@@ -292,6 +292,77 @@ def test_fetch_models_auto_classify_is_conservative() -> None:
     assert all(item["billing_type"] == "paid" for item in items)
 
 
+def test_fetch_models_generic_pricing_fields_any_provider() -> None:
+    """非白名单网关：只要返回常见的价格字段对，也按价格标记免费/付费。"""
+    body = json.dumps(
+        {
+            "data": [
+                {"id": "free-a", "pricing": {"prompt": "0", "completion": "0"}},
+                {"id": "paid-a", "pricing": {"prompt": "0.001", "completion": "0.002"}},
+                {"id": "free-b", "input_price": 0, "output_price": 0},
+                {"id": "paid-b", "input_price": 1e-6, "output_price": 2e-6},
+                {"id": "paid-c", "pricing": {"input": "0.5", "output": "0.5"}},
+                {"id": "free-d", "prompt_price": "0", "completion_price": "0"},
+            ]
+        }
+    )
+    items = fetch_models(
+        "https://gateway.example.com/v1", "k", "custom_gateway", fetcher=_fake_fetcher(body)
+    )
+    assert [item["billing_type"] for item in items] == [
+        "free", "paid", "free", "paid", "paid", "free"
+    ]
+    assert all(item["auto"] is True for item in items)
+
+
+def test_fetch_models_explicit_billing_type_recognizes_credit() -> None:
+    """显式计费字段是唯一能识别「积分」档的途径，且优先级高于价格字段。"""
+    body = json.dumps(
+        {
+            "data": [
+                {"id": "credit-a", "billing_type": "credit"},
+                {"id": "credit-b", "billing": "积分"},
+                {"id": "free-c", "billing_type": "free"},
+                # 显式 credit 优先于价格为 0 的字段
+                {"id": "credit-d", "billing_type": "credit", "pricing": {"prompt": "0", "completion": "0"}},
+                {"id": "unknown", "billing_type": "某种未知计费"},
+            ]
+        }
+    )
+    items = fetch_models(
+        "https://api.example.com/v1", "k", "custom_gateway", fetcher=_fake_fetcher(body)
+    )
+    assert [item["billing_type"] for item in items] == [
+        "credit", "credit", "free", "credit", None
+    ]
+    assert items[4]["auto"] is False
+
+
+def test_fetch_models_no_price_keeps_conservative_contract() -> None:
+    """完全无价格字段时保持既有契约：非白名单待确认、白名单保守付费。"""
+    body = json.dumps({"data": [{"id": "no-price"}]})
+    pending = fetch_models("https://a/v1", "k", "custom_gateway", fetcher=_fake_fetcher(body))
+    assert pending[0]["billing_type"] is None
+    assert pending[0]["auto"] is False
+    white = fetch_models("https://a/v1", "k", "openrouter", fetcher=_fake_fetcher(body))
+    assert white[0]["billing_type"] == "paid"
+
+
+def test_fetch_models_generic_bad_price_is_paid() -> None:
+    """价格字段存在但值非法或为负数（动态路由）时按付费，绝不误标免费导致扣费。"""
+    body = json.dumps(
+        {
+            "data": [
+                {"id": "bad", "pricing": {"prompt": "abc", "completion": "0"}},
+                {"id": "dynamic", "pricing": {"prompt": "-1", "completion": "-1"}},
+            ]
+        }
+    )
+    items = fetch_models("https://a/v1", "k", "custom_gateway", fetcher=_fake_fetcher(body))
+    assert [item["billing_type"] for item in items] == ["paid", "paid"]
+    assert all(item["auto"] is True for item in items)
+
+
 def test_fetch_models_rejects_invalid_url() -> None:
     """非 http(s) 地址拒绝，防止误用 file:// 等协议。"""
     with pytest.raises(ModelFetchError, match="http"):

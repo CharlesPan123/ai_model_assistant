@@ -119,20 +119,91 @@ def _requesty_is_free(entry: dict) -> bool:
 
 
 def supports_auto_billing(provider: str) -> bool:
-    """该厂商是否能从 /models 接口自动识别计费类型。"""
+    """该厂商是否有内置的计费类型识别策略。
+
+    注意：是否真的能识别以 fetch_models 返回的 auto 字段为准——任何厂商只要
+    /models 响应里带价格或计费字段，都能被通用识别逻辑识别，不限于此处白名单。
+    """
     return (provider or "").strip().lower() in _AUTO_BILLING_STRATEGIES
 
 
-def auto_billing_type(provider: str, entry: dict) -> str | None:
-    """返回自动识别的计费类型（free/paid）；厂商不支持或字段缺失时返回 None（待确认）。
+# 条目里可识别的价格字段对：输入价 / 输出价。覆盖主流 OpenAI 兼容网关的命名习惯。
+_PRICE_PAIR_KEYS: tuple[tuple[str, str], ...] = (
+    ("input_price", "output_price"),
+    ("prompt_price", "completion_price"),
+    ("input", "output"),
+    ("prompt", "completion"),
+)
 
-    保守原则：任何字段缺失、非数字、异常值都判定为 paid，绝不误标免费导致误扣费。
+# 条目里显式声明计费类型的字段。价格字段只能区分免费/付费，积分档只能靠这类字段识别。
+_EXPLICIT_BILLING_KEYS: tuple[str, ...] = (
+    "billing_type",
+    "billing",
+    "tier",
+    "pricing_type",
+)
+
+
+def _extract_price_pair(entry: dict) -> tuple[object, object] | None:
+    """从条目中提取 (输入价, 输出价)；同时识别 pricing/price 嵌套对象与顶层字段。"""
+    for container in (entry.get("pricing"), entry.get("price")):
+        if isinstance(container, dict):
+            for input_key, output_key in _PRICE_PAIR_KEYS:
+                if input_key in container and output_key in container:
+                    return container[input_key], container[output_key]
+    for input_key, output_key in _PRICE_PAIR_KEYS:
+        if input_key in entry and output_key in entry:
+            return entry[input_key], entry[output_key]
+    return None
+
+
+def _explicit_billing(entry: dict) -> str | None:
+    """读取显式计费类型字段；值无法识别时忽略，交给价格字段继续判定。"""
+    for key in _EXPLICIT_BILLING_KEYS:
+        value = entry.get(key)
+        if value is None:
+            continue
+        try:
+            return parse_billing_type(value)
+        except ValueError:
+            continue
+    return None
+
+
+def auto_billing_type(provider: str, entry: dict) -> str | None:
+    """返回自动识别的计费类型（free/credit/paid）；无法判定返回 None（待确认）。
+
+    识别优先级：显式计费字段 > 通用价格字段 > 内置策略兜底。
+    任何厂商的 /models 响应只要带价格字段对，都会按价格自动标记，不再依赖厂商白名单。
+
+    保守原则：价格缺失、非数字、负数（动态路由）一律判定为 paid，绝不误标免费导致误扣费。
+    唯一例外是完全没有任何价格字段时：白名单厂商按既有契约标 paid，其余标 None 待用户确认。
     """
-    strategy = _AUTO_BILLING_STRATEGIES.get((provider or "").strip().lower())
-    if strategy is None or not isinstance(entry, dict):
+    if not isinstance(entry, dict):
         return None
-    is_free = _pricing_object_is_free(entry) if strategy == "pricing_object" else _requesty_is_free(entry)
-    return BILLING_FREE if is_free else BILLING_PAID
+
+    explicit = _explicit_billing(entry)
+    if explicit is not None:
+        return explicit
+
+    pair = _extract_price_pair(entry)
+    if pair is not None:
+        input_price, output_price = pair
+        # 两项都必须是可解析的非负数，才允许判免费；否则一律付费
+        if _is_non_negative_number(input_price) and _is_non_negative_number(output_price):
+            return BILLING_FREE if _is_zero(input_price) and _is_zero(output_price) else BILLING_PAID
+        return BILLING_PAID
+
+    strategy = _AUTO_BILLING_STRATEGIES.get((provider or "").strip().lower())
+    return BILLING_PAID if strategy is not None else None
+
+
+def _is_non_negative_number(value: object) -> bool:
+    """价格是否为可解析的非负数；负数（如动态路由 -1）视为不可用。"""
+    try:
+        return float(value) >= 0  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return False
 
 
 def fetch_models(
@@ -145,9 +216,9 @@ def fetch_models(
 ) -> list[dict]:
     """从厂商的 OpenAI 兼容 `/models` 接口拉取模型列表。
 
-    返回每项含 `id`、`billing_type`（free/paid 或 None=待确认）、`billing_label`、
-    `auto`（是否自动识别）。支持自动分级的厂商（见 `_AUTO_BILLING_STRATEGIES`）按真实价格字段
-    判定免费/付费，其余厂商计费类型留空由用户手动确认，避免误标免费导致误扣费。
+    返回每项含 `id`、`billing_type`（free/credit/paid 或 None=待确认）、`billing_label`、
+    `auto`（是否自动识别）。只要响应带价格字段对或显式计费字段，任何厂商都会按真实数据
+    自动标记（含积分档）；完全无可识别字段时，非白名单厂商留空由用户手动确认，避免误标免费。
     """
     url = str(base_url or "").strip().rstrip("/")
     if not url.startswith(("http://", "https://")):
