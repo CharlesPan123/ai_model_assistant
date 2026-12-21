@@ -13,8 +13,29 @@ const error = ref('')
 const stats = ref(null)
 const showAttemptDetails = ref(false)
 const refreshing = ref(false)
+// 最近调用记录里「逐次尝试」默认折叠，只按记录 id 记忆被展开的行；自动刷新不会重置
+const expandedAttemptIds = ref(new Set())
 let refreshTimer = null
 let disposed = false
+
+// 切换某条记录的逐次明细展开状态；Set 需整体替换以触发 Vue 响应式更新
+function toggleAttempts(id) {
+  const next = new Set(expandedAttemptIds.value)
+  if (next.has(id)) next.delete(id)
+  else next.add(id)
+  expandedAttemptIds.value = next
+}
+
+// 折叠态摘要：只统计成功与失败次数（跳过/调用中不计入，避免误导）
+function attemptSummary(item) {
+  let success = 0
+  let failed = 0
+  for (const attempt of item.attempts || []) {
+    if (attempt.status === 'success') success += 1
+    else if (attempt.status === 'error') failed += 1
+  }
+  return { success, failed }
+}
 
 async function load({ silent = false } = {}) {
   if (refreshing.value) return
@@ -272,15 +293,35 @@ const callStatusClass = (status) =>
               <td>{{ formatNumber(item.failover_count) }}</td>
               <td class="attempts-cell">
                 <template v-if="item.attempts && item.attempts.length">
-                  <div v-for="(attempt, index) in item.attempts" :key="index" class="attempt-line">
-                    <span class="attempt-index">{{ index + 1 }}</span>
-                    <span :class="['badge', attemptStatusClass(attempt.status)]">{{ attemptStatusLabel(attempt.status) }}</span>
-                    <span v-if="attempt.cache_hit" class="badge badge-blue">缓存命中</span>
-                    <span class="attempt-provider">{{ attempt.provider_name || attempt.provider || '—' }}</span>
-                    <code class="muted-code">{{ attempt.model || '—' }}</code>
-                    <span class="muted">{{ attempt.status === 'calling' ? '调用中' : formatDuration(attempt.duration_ms) }}</span>
-                    <span v-if="attempt.error_kind" class="muted" :title="attempt.error || ''">（{{ attempt.error_kind }}）</span>
-                    <span v-if="attempt.total_tokens" class="muted">{{ formatNumber(attempt.total_tokens) }} Token</span>
+                  <button
+                    type="button"
+                    class="attempts-toggle"
+                    :aria-expanded="expandedAttemptIds.has(item.id)"
+                    @click="toggleAttempts(item.id)"
+                  >
+                    <span class="attempts-caret">{{ expandedAttemptIds.has(item.id) ? '▼' : '▶' }}</span>
+                    <span class="muted">{{ item.attempts.length }} 次尝试</span>
+                    <span v-if="attemptSummary(item).success" class="badge badge-green">
+                      成功 {{ attemptSummary(item).success }}
+                    </span>
+                    <span v-if="attemptSummary(item).failed" class="badge badge-red">
+                      失败 {{ attemptSummary(item).failed }}
+                    </span>
+                    <span v-if="!attemptSummary(item).success && !attemptSummary(item).failed" class="muted">
+                      均跳过/调用中
+                    </span>
+                  </button>
+                  <div v-if="expandedAttemptIds.has(item.id)" class="attempts-detail">
+                    <div v-for="(attempt, index) in item.attempts" :key="index" class="attempt-line">
+                      <span class="attempt-index">{{ index + 1 }}</span>
+                      <span :class="['badge', attemptStatusClass(attempt.status)]">{{ attemptStatusLabel(attempt.status) }}</span>
+                      <span v-if="attempt.cache_hit" class="badge badge-blue">缓存命中</span>
+                      <span class="attempt-provider">{{ attempt.provider_name || attempt.provider || '—' }}</span>
+                      <code class="muted-code">{{ attempt.model || '—' }}</code>
+                      <span class="muted">{{ attempt.status === 'calling' ? '调用中' : formatDuration(attempt.duration_ms) }}</span>
+                      <span v-if="attempt.error_kind" class="muted" :title="attempt.error || ''">（{{ attempt.error_kind }}）</span>
+                      <span v-if="attempt.total_tokens" class="muted">{{ formatNumber(attempt.total_tokens) }} Token</span>
+                    </div>
                   </div>
                 </template>
                 <span v-else class="muted">无逐次明细</span>

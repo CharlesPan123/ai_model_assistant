@@ -790,11 +790,37 @@ code {
   word-break: break-word;
 }
 
-/* 最近调用记录：逐次尝试明细 */
+/* 最近调用记录：逐次尝试明细（默认折叠，点击展开） */
 .attempts-cell {
-  min-width: 260px;
+  min-width: 170px;
   max-width: 460px;
   line-height: 1.7;
+}
+
+.attempts-toggle {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  padding: 0;
+  border: none;
+  background: none;
+  color: inherit;
+  text-align: left;
+  font-size: 12px;
+}
+
+.attempts-caret {
+  display: inline-block;
+  width: 12px;
+  color: var(--muted);
+  font-size: 10px;
+}
+
+.attempts-detail {
+  margin-top: 4px;
+  padding-left: 6px;
+  border-left: 2px solid var(--border, #e2e8f0);
 }
 
 .attempt-line {

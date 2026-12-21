@@ -18,6 +18,7 @@ const fetchingModels = ref(false)
 const fetchNotice = ref('')
 const fetchedModels = ref([]) // 每项：{ id, billing_type, billing_label, auto, selected }
 const fetchedProvider = ref('')
+const fetchedAutoBilling = ref(false) // 该厂商能否按接口价格字段自动识别计费类型，用于驱动提示文案
 
 const form = reactive({
   api_key: '',
@@ -96,15 +97,39 @@ function closeEdit() {
   editError.value = ''
 }
 
-// 解析已填写的模型字符串，提取出模型名（去掉 #计费类型 与 @截止时间）用于回填勾选态
-function selectedModelIds() {
-  return form.models
-    .split(',')
-    .map((part) => part.trim().split('@')[0].split('#')[0].trim())
-    .filter(Boolean)
+// 计费类型标签 → 内部值的反查表，用于还原已配置模型在 models 字符串里的计费类型
+// 后端同时接受「免费」与「免费模型」两种写法，这里一并覆盖，避免手写短标签被误判成未配置
+const billingTypeByLabel = {
+  免费模型: 'free',
+  免费: 'free',
+  积分模型: 'credit',
+  积分: 'credit',
+  付费模型: 'paid',
+  付费: 'paid',
 }
 
-// 调用后端 /models 接口拉取模型；已勾选过的模型保持勾选，计费类型自动识别结果作为默认选择
+// 解析已填写的 models 字符串：模型名 → { until, billing_type }
+// 格式为「模型名@截止时间#计费类型」，其中 @ 与 # 两段都可省略
+function parseConfiguredModels() {
+  const result = {}
+  form.models
+    .split(',')
+    .map((part) => part.trim())
+    .filter(Boolean)
+    .forEach((part) => {
+      const [nameAndUntil, tierLabel] = part.split('#')
+      const [name, until] = nameAndUntil.split('@')
+      const modelName = (name || '').trim()
+      if (!modelName) return
+      result[modelName] = {
+        until: (until || '').trim(),
+        billing_type: billingTypeByLabel[(tierLabel || '').trim()] || '',
+      }
+    })
+  return result
+}
+
+// 调用后端 /models 接口拉取模型；计费类型分三种来源处理，避免把付费模型误标成免费
 async function fetchModels() {
   if (!editing.value || fetchingModels.value) return
   fetchNotice.value = ''
@@ -115,21 +140,39 @@ async function fetchModels() {
       base_url: form.base_url.trim(),
       api_key: form.api_key.trim(),
     })
-    const alreadySelected = new Set(selectedModelIds())
-    // 默认计费类型：OpenRouter 用价格识别结果，其余厂商沿用该厂商已配置的计费类型，避免逐个手选
+    const configured = parseConfiguredModels()
+    const alreadySelected = new Set(Object.keys(configured))
     const defaultTier = form.billing_type || 'free'
-    fetchedModels.value = (data.models || []).map((item) => ({
-      ...item,
-      billing_type: item.billing_type || defaultTier,
-      selected: alreadySelected.has(item.id),
-    }))
+    fetchedAutoBilling.value = data.auto_billing === true
+    fetchedModels.value = (data.models || []).map((item) => {
+      const auto = item.auto === true
+      const history = configured[item.id]
+      let tier
+      if (auto) {
+        // 自动识别厂商（价格字段可靠）：沿用识别结果，字段缺失时回退厂商默认
+        tier = item.billing_type || defaultTier
+      } else if (history) {
+        // 非自动识别但此前已配置：保留历史计费类型，不擅自改成免费，避免破坏已有配置
+        tier = history.billing_type || defaultTier
+      } else {
+        // 非自动识别的新模型：标为「不使用」，强制用户确认计费类型，防止被当作免费模型优先路由
+        tier = 'none'
+      }
+      return {
+        ...item,
+        billing_type: tier,
+        selected: alreadySelected.has(item.id),
+      }
+    })
     fetchedProvider.value = data.provider
+    const pendingCount = fetchedModels.value.filter((m) => m.billing_type === 'none').length
     if (!fetchedModels.value.length) {
       fetchNotice.value = '该厂商接口返回了空模型列表，请检查接口地址与密钥。'
-    } else if (data.auto_billing) {
+    } else if (fetchedAutoBilling.value) {
       fetchNotice.value = `已拉取 ${fetchedModels.value.length} 个模型，并按价格自动标记免费 / 付费，可直接修改；选「不使用」则跳过该模型。`
     } else {
-      fetchNotice.value = `已拉取 ${fetchedModels.value.length} 个模型，已按厂商默认计费类型（${billingLabels[defaultTier] || defaultTier}）预选，可直接修改；选「不使用」则跳过该模型。`
+      // 明确告知：未识别的模型不会自动标免费，必须手动确认后才会写入模型列表
+      fetchNotice.value = `已拉取 ${fetchedModels.value.length} 个模型；该厂商无法自动识别计费类型，其中 ${pendingCount} 个未配置模型已标为「不使用」，请为要使用的模型手动选择计费类型后再点「填入模型列表」。已配置过的模型沿用原计费类型，请一并确认是否正确。`
     }
   } catch (err) {
     editError.value = err.message || '拉取模型失败'
@@ -142,18 +185,10 @@ async function fetchModels() {
 // billing_type 为 none 的模型视为「不使用」，即使勾选也不会写入
 function applyFetchedModels() {
   const chosen = fetchedModels.value.filter((item) => item.selected && item.billing_type !== 'none')
-  const existing = {}
-  form.models
-    .split(',')
-    .map((part) => part.trim())
-    .filter(Boolean)
-    .forEach((part) => {
-      const [nameAndUntil] = part.split('#')
-      const [name, until] = nameAndUntil.split('@')
-      existing[name.trim()] = (until || '').trim()
-    })
+  const existing = parseConfiguredModels()
   const parts = chosen.map((item) => {
-    const until = existing[item.id] || ''
+    // 复用同一套解析规则回填截止时间，避免拉取与填入两处解析出现偏差
+    const until = existing[item.id] ? existing[item.id].until : ''
     const withUntil = until ? `${item.id}@${until}` : item.id
     const tier = billingLabels[item.billing_type]
     return tier ? `${withUntil}#${tier}` : withUntil
@@ -462,7 +497,7 @@ onMounted(load)
 
             <div v-if="fetchedModels.length" class="fetched-models">
               <div class="fetched-models-head">
-                <strong>拉取到的模型（计费类型已预选，可修改并点「填入模型列表」）</strong>
+                <strong>拉取到的模型（{{ fetchedAutoBilling ? '计费类型已自动识别' : '计费类型需手动确认' }}，可修改并点「填入模型列表」）</strong>
                 <span class="muted">{{ fetchedModels.filter((m) => m.selected && m.billing_type !== 'none').length }} / {{ fetchedModels.length }} 将使用</span>
               </div>
               <div class="fetched-models-list">
