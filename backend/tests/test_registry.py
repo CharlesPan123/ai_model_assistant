@@ -50,6 +50,8 @@ def test_provider_defs_cover_builtin_providers() -> None:
     assert get_provider_def("qianfan").note
     assert get_provider_def("volcengine").note
     assert "2026-12-31" in get_provider_def("tencent_tokenhub").note
+    assert all(d.website.startswith("https://") for d in PROVIDER_DEFS)
+    assert get_provider_def("zhipu").website == "https://open.bigmodel.cn/"
     assert get_provider_def("unknown") is None
 
 

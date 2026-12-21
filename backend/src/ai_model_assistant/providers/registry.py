@@ -207,6 +207,8 @@ class ProviderDef:
     note: str = ""
     # 未显式选择计费类型时的默认值：free 免费 / credit 积分 / paid 付费
     default_billing_type: str = BILLING_FREE
+    # 厂商官网 / 控制台地址：模型渠道页点击卡片跳转
+    website: str = ""
 
 
 @dataclass(frozen=True)
@@ -238,6 +240,7 @@ PROVIDER_DEFS: tuple[ProviderDef, ...] = (
         default_base_url="https://open.bigmodel.cn/api/paas/v4",
         default_models=("glm-4-flash",),
         default_priority=10,
+        website="https://open.bigmodel.cn/",
     ),
     ProviderDef(
         id="deepseek",
@@ -248,6 +251,7 @@ PROVIDER_DEFS: tuple[ProviderDef, ...] = (
         default_priority=20,
         default_billing_type=BILLING_PAID,
         note="DeepSeek 官方 API 已改为付费，默认标记为付费模型（仅在免费 / 积分模型均不可用时才会被尝试，也可在配置中改选计费类型）。",
+        website="https://platform.deepseek.com/",
     ),
     ProviderDef(
         id="siliconflow",
@@ -256,6 +260,7 @@ PROVIDER_DEFS: tuple[ProviderDef, ...] = (
         default_base_url="https://api.siliconflow.cn/v1",
         default_models=("Qwen/Qwen2.5-7B-Instruct",),
         default_priority=30,
+        website="https://cloud.siliconflow.cn/",
     ),
     ProviderDef(
         id="dashscope",
@@ -264,6 +269,7 @@ PROVIDER_DEFS: tuple[ProviderDef, ...] = (
         default_base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
         default_models=("qwen-turbo",),
         default_priority=40,
+        website="https://bailian.console.aliyun.com/",
     ),
     ProviderDef(
         id="groq",
@@ -272,6 +278,7 @@ PROVIDER_DEFS: tuple[ProviderDef, ...] = (
         default_base_url="https://api.groq.com/openai/v1",
         default_models=("llama-3.3-70b-versatile",),
         default_priority=50,
+        website="https://console.groq.com/",
     ),
     ProviderDef(
         id="openrouter",
@@ -280,6 +287,7 @@ PROVIDER_DEFS: tuple[ProviderDef, ...] = (
         default_base_url="https://openrouter.ai/api/v1",
         default_models=("meta-llama/llama-3.3-70b-instruct:free",),
         default_priority=60,
+        website="https://openrouter.ai/",
     ),
     ProviderDef(
         id="gemini",
@@ -290,6 +298,7 @@ PROVIDER_DEFS: tuple[ProviderDef, ...] = (
         default_priority=70,
         extra_key_envs=("GOOGLE_API_KEY",),
         note="这里用的是 OpenAI 兼容地址 /v1beta/openai，与原生 Gemini 接口 /v1beta 不同，不要混用。",
+        website="https://aistudio.google.com/",
     ),
     ProviderDef(
         id="nvidia",
@@ -299,6 +308,7 @@ PROVIDER_DEFS: tuple[ProviderDef, ...] = (
         default_models=("meta/llama-3.3-70b-instruct",),
         default_priority=80,
         note="免费额度面向开发 / 评估用途；模型 ID 必须与 build.nvidia.com 上显示的名称完全一致。",
+        website="https://build.nvidia.com/",
     ),
     ProviderDef(
         id="modelscope",
@@ -308,6 +318,7 @@ PROVIDER_DEFS: tuple[ProviderDef, ...] = (
         default_models=("Qwen/Qwen2.5-7B-Instruct",),
         default_priority=90,
         note="需要手机号并绑定阿里云账号；免费额度按每日魔粒计算，用完后当天调用会失败。",
+        website="https://modelscope.cn/",
     ),
     ProviderDef(
         id="spark",
@@ -317,6 +328,7 @@ PROVIDER_DEFS: tuple[ProviderDef, ...] = (
         default_models=("lite",),
         default_priority=100,
         note="需先在讯飞控制台开通对应版本，API Key 填该版本的 APIPassword；免费模型名通常为 lite。",
+        website="https://console.xfyun.cn/",
     ),
     ProviderDef(
         id="qianfan",
@@ -326,6 +338,7 @@ PROVIDER_DEFS: tuple[ProviderDef, ...] = (
         default_models=("ernie-speed-128k",),
         default_priority=110,
         note="需完成实名认证；仅 ERNIE-Speed / Lite / Tiny 系列长期免费，其他模型是限时赠送额度。",
+        website="https://qianfan.cloud.baidu.com/",
     ),
     ProviderDef(
         id="cloudflare",
@@ -336,6 +349,7 @@ PROVIDER_DEFS: tuple[ProviderDef, ...] = (
         default_models=("@cf/meta/llama-3.3-70b-instruct-fp8-fast",),
         default_priority=120,
         note="接口地址必须把 {account_id} 替换为 Cloudflare 账户 ID 后才能保存；模型名以 @cf/ 开头。",
+        website="https://dash.cloudflare.com/",
     ),
     ProviderDef(
         id="sambanova",
@@ -345,6 +359,7 @@ PROVIDER_DEFS: tuple[ProviderDef, ...] = (
         default_models=("gpt-oss-120b",),
         default_priority=130,
         note="免费层限流较严（约 20 RPM / 20 RPD），适合作为低频兜底渠道。",
+        website="https://cloud.sambanova.ai/",
     ),
     ProviderDef(
         id="kilo",
@@ -354,6 +369,7 @@ PROVIDER_DEFS: tuple[ProviderDef, ...] = (
         default_models=("kilo-auto/free",),
         default_priority=140,
         note="免费模型限速约 200 次/小时/IP，无需账号也可调用；模型名可填 kilo-auto/free。",
+        website="https://kilocode.ai/",
     ),
     ProviderDef(
         id="cohere",
@@ -363,6 +379,7 @@ PROVIDER_DEFS: tuple[ProviderDef, ...] = (
         default_models=("command-a-03-2025",),
         default_priority=150,
         note="免费试用 Key 每月共 1000 次调用（约 20 RPM），仅限评估测试，官方不允许生产或商业用途；输入输出可能被用于产品改进。",
+        website="https://dashboard.cohere.com/",
     ),
     ProviderDef(
         id="requesty",
@@ -372,6 +389,7 @@ PROVIDER_DEFS: tuple[ProviderDef, ...] = (
         default_models=("google/gemma-4-31b-it",),
         default_priority=160,
         note="未充值组织免费模型合计约 200 次/天、20 次/分钟；免费模型名单会变动；部分免费模型会记录提示词最长 30 天或用于训练，勿发送敏感数据。",
+        website="https://app.requesty.ai/",
     ),
     ProviderDef(
         id="typhoon",
@@ -381,6 +399,7 @@ PROVIDER_DEFS: tuple[ProviderDef, ...] = (
         default_models=("typhoon-v2.5-30b-a3b-instruct",),
         default_priority=170,
         note="永久免费的研究展示 API（约 5 次/秒、200 次/分钟），主打泰语/英语；调用数据会用于改进模型，生产用途请走官方推荐合作方。",
+        website="https://opentyphoon.ai/",
     ),
     ProviderDef(
         id="moark",
@@ -390,6 +409,7 @@ PROVIDER_DEFS: tuple[ProviderDef, ...] = (
         default_models=("DeepSeek-V4.1-Flash-1214",),
         default_priority=180,
         note="需 Gitee 账号登录并完成开发者认证后创建「免费体验访问令牌」；每账号每天共 100 次免费调用（所有模型合计），超限返回 400；模型 ID 以模型广场为准。",
+        website="https://ai.gitee.com/",
     ),
     ProviderDef(
         id="gonka",
@@ -399,6 +419,7 @@ PROVIDER_DEFS: tuple[ProviderDef, ...] = (
         default_models=("MiniMaxAI/MiniMax-M2.7",),
         default_priority=190,
         note="免费档每月至少 100 万 Tokens（每月 1 日重置、余额不结转，按最贵模型折算）；注册可能要求手机号验证，免费额度用完即报错，需充值才能继续。",
+        website="https://gonkabroker.com/",
     ),
     ProviderDef(
         id="meganova",
@@ -408,6 +429,7 @@ PROVIDER_DEFS: tuple[ProviderDef, ...] = (
         default_models=("meganova-ai/manta-mini-1.0",),
         default_priority=200,
         note="免费注册无需绑卡，Tier 1 每个免费模型 50 次/天（UTC 零点重置）、60 RPM；偏角色扮演/开源模型，免费额度仅供测试交互且平台对输入内容有较宽授权，勿发送敏感信息。",
+        website="https://meganova.ai/",
     ),
     ProviderDef(
         id="sealion",
@@ -417,6 +439,7 @@ PROVIDER_DEFS: tuple[ProviderDef, ...] = (
         default_models=("aisingapore/Qwen-SEA-LION-v4.5-27B-IT",),
         default_priority=210,
         note="免费试验 Key（约 10 RPM，需 Google 登录），仅限概念验证，不保证可用性或有效期；主攻东南亚语言，生产请使用官方云合作方。",
+        website="https://sea-lion.ai/",
     ),
     ProviderDef(
         id="sensenova",
@@ -426,6 +449,7 @@ PROVIDER_DEFS: tuple[ProviderDef, ...] = (
         default_models=("sensenova-6.8-flash-lite",),
         default_priority=220,
         note="公测期免费（约每模型 1500 次/5 小时，以控制台为准），需手机号及实名认证；公测结束或额度规则可能调整。",
+        website="https://console.sensenova.cn/",
     ),
     ProviderDef(
         id="volcengine",
@@ -435,6 +459,7 @@ PROVIDER_DEFS: tuple[ProviderDef, ...] = (
         default_models=("doubao-lite-32k",),
         default_priority=230,
         note="需手机号注册并完成实名认证；Doubao-Lite 据活动长期免费但约 2 QPS，其他模型多为一次性或每日签到额度；默认可能产生后付费，务必先在控制台开启「安心体验」并确认免费状态，模型也可改填 ep- 开头的接入点 ID。",
+        website="https://console.volcengine.com/ark/",
     ),
     ProviderDef(
         id="tencent_tokenhub",
@@ -444,6 +469,7 @@ PROVIDER_DEFS: tuple[ProviderDef, ...] = (
         default_models=("hy4-flash",),
         default_priority=240,
         note="限时新人福利：每个语言模型 100 万 Tokens，活动截至 2026-12-31（领取后有效期最长 1 年）；需腾讯云实名认证；额度用尽后未开后付费会自动停止，并非长期免费。",
+        website="https://cloud.tencent.com/product/tokenhub",
     ),
 )
 

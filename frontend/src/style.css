@@ -652,6 +652,82 @@ code {
   margin-bottom: 14px;
 }
 
+.provider-card-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+  gap: 14px;
+}
+
+.provider-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px 18px;
+  color: inherit;
+  text-decoration: none;
+  border: 1px solid transparent;
+  border-radius: 12px;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease, transform 0.15s ease;
+}
+
+.provider-card:hover {
+  transform: translateY(-1px);
+  box-shadow: 0 6px 18px rgba(15, 23, 42, 0.1);
+}
+
+.provider-card-green {
+  background: linear-gradient(180deg, #f0fdf4, #dcfce7);
+  border-color: #86efac;
+}
+
+.provider-card-green:hover {
+  border-color: #4ade80;
+}
+
+.provider-card-red {
+  background: linear-gradient(180deg, #fef2f2, #fee2e2);
+  border-color: #fca5a5;
+}
+
+.provider-card-red:hover {
+  border-color: #f87171;
+}
+
+.provider-card-gray {
+  background: linear-gradient(180deg, #f8fafc, #eef2f7);
+  border-color: #dbe2ea;
+}
+
+.provider-card-gray:hover {
+  border-color: #cbd5e1;
+}
+
+.provider-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.provider-card-name {
+  color: #0f172a;
+  font-size: 14.5px;
+  line-height: 1.4;
+}
+
+.provider-card-link {
+  color: var(--muted);
+  font-size: 12.5px;
+}
+
+.provider-card-green .provider-card-link {
+  color: #15803d;
+}
+
+.provider-card-red .provider-card-link {
+  color: #b91c1c;
+}
+
 /* ---------- 表格 ---------- */
 
 .table-wrap {

@@ -558,7 +558,25 @@ def make_handler(app: AppContext) -> type[BaseHTTPRequestHandler]:
                 return
             router = self.context.get_router(conn, user["id"])
             snapshot = router.snapshot()
-            snapshot["known_providers"] = [{"id": d.id, "name": d.name} for d in PROVIDER_DEFS]
+            configs = {
+                item["id"]: item for item in provider_configs.list_configs(conn, user["id"])
+            }
+            providers = []
+            for definition in PROVIDER_DEFS:
+                config = configs.get(definition.id, {})
+                has_key = bool(config.get("has_key"))
+                enabled = bool(config.get("enabled", True))
+                providers.append(
+                    {
+                        "id": definition.id,
+                        "name": definition.name,
+                        "website": definition.website,
+                        "has_key": has_key,
+                        "enabled": enabled,
+                        "configured": has_key and enabled,
+                    }
+                )
+            snapshot["known_providers"] = providers
             self._send_json(HTTPStatus.OK, snapshot)
 
         # ---------- 免费额度领取任务清单（半自动提醒） ----------

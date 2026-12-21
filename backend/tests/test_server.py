@@ -229,6 +229,11 @@ def test_keys_chat_failover_context_and_stats(server_env) -> None:
     statuses = {m["provider"]: m["status"] for m in payload["models"]}
     assert statuses == {"zhipu": "cooldown", "groq": "available"}
     assert payload["known_providers"]
+    provider_cards = {p["id"]: p for p in payload["known_providers"]}
+    assert provider_cards["zhipu"]["website"].startswith("https://")
+    assert provider_cards["zhipu"]["configured"] is True
+    assert provider_cards["groq"]["configured"] is True
+    assert provider_cards["deepseek"]["configured"] is False
 
     # 管理员查看自己的统计
     status, _, stats = admin.request("GET", "/api/stats")

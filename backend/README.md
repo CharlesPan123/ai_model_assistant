@@ -208,7 +208,7 @@ docker compose -f docker-compose.yml -f docker-compose.with-mysql.yml up -d --bu
 | `POST` | `/api/keys` | 登录 | `{"name"}` 为当前用户创建 API Key，响应中 `key` 为完整明文（仅此一次） |
 | `DELETE` | `/api/keys/<id>` | 登录 | 删除（软吊销）自己的 API Key；不能删除他人 Key（管理员同样不可） |
 | `GET` | `/api/stats` | 登录 | 仅返回当前用户自己的用量统计；支持 `&key_id=<id>`（`scope` 参数不再生效，始终按用户隔离） |
-| `GET` | `/api/providers` | 登录 | 当前用户已加载的免费模型渠道及状态（可用 / 冷却中 / 免费期已过），附 `known_providers` |
+| `GET` | `/api/providers` | 登录 | 当前用户已加载的模型渠道及状态，附 `known_providers`（全部内置厂商的官网地址、是否已配置等） |
 | `GET` | `/api/provider-configs` | 登录 | 查看当前用户自己的厂商配置（厂商 API Key 仅返回脱敏信息） |
 | `PUT` | `/api/provider-configs/<id>` | 登录 | 保存当前用户自己的厂商配置并立即重载其专属路由 |
 | `DELETE` | `/api/provider-configs/<id>` | 登录 | 清除当前用户自己的厂商配置并立即重载其专属路由 |
