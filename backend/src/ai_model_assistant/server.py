@@ -46,7 +46,17 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 import pymysql
 
-from . import __version__, api_keys, auth, claim_store, claim_tasks, db, provider_configs, usage
+from . import (
+    __version__,
+    api_keys,
+    auth,
+    claim_store,
+    claim_tasks,
+    db,
+    provider_configs,
+    router_state,
+    usage,
+)
 from .api_keys import ApiKeyError
 from .auth import AuthError
 from .config import DatabaseConfig, load_dotenv
@@ -66,7 +76,6 @@ from .providers.registry import (
     ModelFetchError,
     fetch_models,
     get_provider_def,
-    supports_auto_billing,
 )
 
 MAX_BODY_BYTES = 1024 * 1024  # 1 MB
@@ -96,27 +105,52 @@ class AppContext:
         """
         candidates = provider_configs.load_candidates(conn, user_id)
         signature = router_signature(candidates)
+        # 每次请求都从持久化状态读取成功候选与冷却，使跨进程/重启生效；
+        # 读取失败降级为 (None, {})，由本进程内存状态兜底。
+        stored, stored_cooldowns = router_state.load_state(conn, user_id)
         with self._router_lock:
             router = self._routers.get(user_id)
+            memory = router.preferred_key if router is not None else None
             if router is None or getattr(router, "signature", None) != signature:
-                preferred = router.preferred_key if router is not None else None
                 router = self.router_factory(candidates)
-                # 配置变化（如停用厂商）重建路由时保留成功缓存；若缓存厂商已不可用则自动清空
-                router.set_preferred_key(preferred)
                 self._routers[user_id] = router
+            # 同步仍有效的成功缓存：持久化值优先，失效时回退内存值；配置变更导致失效则清空
+            router.set_preferred_key(_preferred_for(candidates, stored, memory))
+            # 应用持久化的冷却状态；本进程已有的更长冷却不被覆盖
+            router.apply_cooldowns(stored_cooldowns)
             return router
 
     def reload_router(self, conn: pymysql.connections.Connection, user_id: int) -> ModelRouter:
         """该用户的厂商配置变更后，重建其专属路由器并保留其他用户的状态。"""
         with self._router_lock:
             old_router = self._routers.get(user_id)
-            preferred = old_router.preferred_key if old_router is not None else None
+            memory = old_router.preferred_key if old_router is not None else None
             candidates = provider_configs.load_candidates(conn, user_id)
+            stored, stored_cooldowns = router_state.load_state(conn, user_id)
             router = self.router_factory(candidates)
-            # 停用/删除缓存厂商时 set_preferred_key 会自动清空该厂商的模型缓存
-            router.set_preferred_key(preferred)
+            # 停用/删除缓存厂商时 _preferred_for 会剔除失效 key，set_preferred_key 再兜底清空
+            router.set_preferred_key(_preferred_for(candidates, stored, memory))
+            router.apply_cooldowns(stored_cooldowns)
             self._routers[user_id] = router
             return router
+
+
+def _preferred_for(
+    candidates: list[ModelCandidate],
+    stored: str | None,
+    memory: str | None,
+) -> str | None:
+    """从持久化缓存与内存缓存中选出仍有效的成功候选 key。
+
+    - 持久化值优先（跨进程/重启生效）；它已失效（厂商停用/模型删除）时回退内存值；
+    - 两者都不在当前候选里则返回 None，让路由退回配置顺序。
+    """
+    valid = {candidate.key for candidate in candidates}
+    if stored and stored in valid:
+        return stored
+    if memory and memory in valid:
+        return memory
+    return None
 
 
 def _is_truthy(value: str | None) -> bool:
@@ -413,6 +447,22 @@ def _touch_last_used_safely(
                 retry_conn.close()
             except Exception:
                 pass
+
+
+def _save_router_state_safely(
+    conn: pymysql.connections.Connection,
+    db_config: DatabaseConfig,
+    user_id: int,
+    preferred_key: str | None,
+    cooldowns: dict[str, dict],
+) -> None:
+    """持久化成功缓存与冷却状态；内部已做连接重试，这里只负责失败留痕，不影响主链路。"""
+    saved = router_state.save_state(conn, db_config, user_id, preferred_key, cooldowns)
+    if not saved:
+        print(
+            f"[router_state] 持久化路由状态失败 user={user_id} preferred={preferred_key}",
+            flush=True,
+        )
 
 
 def normalize_messages(raw: object) -> tuple[list[dict] | None, str | None]:
@@ -993,7 +1043,8 @@ def make_handler(app: AppContext) -> type[BaseHTTPRequestHandler]:
                     "provider": definition.id,
                     "provider_name": definition.name,
                     "models": models,
-                    "auto_billing": supports_auto_billing(definition.id),
+                    # 以本次拉取的实际识别结果为准，而非厂商白名单：通用识别对非白名单厂商同样生效
+                    "auto_billing": any(item.get("auto") for item in models),
                 },
             )
 
@@ -1240,6 +1291,16 @@ def make_handler(app: AppContext) -> type[BaseHTTPRequestHandler]:
                     "internal_error",
                 )
                 return
+            finally:
+                # 无论成功失败都持久化状态：成功缓存置顶 + 新产生的冷却跨进程/重启生效。
+                # router_state 内部已做连接重试与失败降级，这里不影响主链路。
+                _save_router_state_safely(
+                    conn,
+                    self.context.db_config,
+                    record["user_id"],
+                    router.preferred_key,
+                    router.export_cooldowns(),
+                )
 
             _touch_last_used_safely(conn, self.context.db_config, record["id"])
             log_call(

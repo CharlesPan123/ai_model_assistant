@@ -156,6 +156,20 @@ def _migrate_users(cursor) -> None:
         )
 
 
+def _migrate_router_state_cooldowns(cursor) -> None:
+    """兼容旧库：为 router_state 补充冷却状态字段。"""
+    cursor.execute("SHOW TABLES LIKE 'router_state'")
+    if cursor.fetchone() is None:
+        return  # 表尚未建（老库），CREATE TABLE 已含该列
+    cursor.execute("SHOW COLUMNS FROM router_state LIKE 'cooldowns_json'")
+    if cursor.fetchone() is None:
+        cursor.execute(
+            "ALTER TABLE router_state ADD COLUMN cooldowns_json TEXT NULL "
+            "COMMENT '候选冷却状态 JSON：{key:{cooldown_until,last_error_kind}}，跨进程/重启保留失败熔断' "
+            "AFTER preferred_key"
+        )
+
+
 def init_db(config: DatabaseConfig | None = None) -> None:
     """创建数据库（如不存在）并初始化全部表结构（幂等）。"""
     cfg = config or DatabaseConfig.from_env()
@@ -182,6 +196,7 @@ def init_db(config: DatabaseConfig | None = None) -> None:
             _migrate_users(cursor)
             _migrate_provider_configs(cursor)
             _migrate_provider_billing_type(cursor)
+            _migrate_router_state_cooldowns(cursor)
     finally:
         connection.close()
 

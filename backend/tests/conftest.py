@@ -20,6 +20,7 @@ TABLES = (
     "api_keys",
     "provider_configs",
     "claim_tasks",
+    "router_state",
     "users",
 )
 
