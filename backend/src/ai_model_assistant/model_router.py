@@ -14,6 +14,24 @@ from .providers.registry import ModelCandidate, billing_type_label
 FREE_EXPIRED_MESSAGE = "免费期已过"
 
 
+def router_signature(candidates: list[ModelCandidate]) -> tuple:
+    """候选渠道配置指纹：任一渠道被启用 / 停用或配置变化时指纹都会改变。"""
+    ordered = sorted(candidates, key=lambda candidate: candidate.billing_rank)
+    return tuple(
+        (
+            candidate.provider,
+            candidate.provider_name,
+            candidate.model,
+            candidate.base_url,
+            candidate.api_key,
+            candidate.free_until,
+            candidate.priority,
+            candidate.billing_type,
+        )
+        for candidate in ordered
+    )
+
+
 def count_failovers(attempts: list[dict]) -> int:
     """统计真正的「切换」次数：只有实际发起过请求且失败、随后又尝试下一家才算一次。
 
@@ -75,6 +93,8 @@ class ModelRouter:
     ) -> None:
         # 严格遵守计费类型顺序：免费 → 积分 → 付费；同类型内保持传入顺序（由 registry 按优先级排序）
         self._candidates = sorted(candidates, key=lambda candidate: candidate.billing_rank)
+        # 保存当前候选手册指纹，供上层在每次请求前校验数据库配置是否已变化
+        self.signature = router_signature(self._candidates)
         self._factory = provider_factory or self._default_factory
         self._clock = clock
         self._monotonic = monotonic

@@ -822,6 +822,28 @@ code {
   border-radius: 12px;
 }
 
+.stat-card-clickable {
+  cursor: pointer;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease, transform 0.15s ease;
+}
+
+.stat-card-clickable:hover {
+  border-color: #bfd3ff;
+  box-shadow: 0 6px 18px rgba(37, 99, 235, 0.12);
+  transform: translateY(-1px);
+}
+
+.stat-card-clickable:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}
+
+.stat-card-more {
+  color: var(--primary);
+  font-size: 12px;
+  font-weight: 500;
+}
+
 .stat-label {
   color: #64748b;
   font-size: 12.5px;
@@ -890,6 +912,17 @@ code {
 
 .modal-wide {
   max-width: 580px;
+}
+
+.modal-xwide {
+  max-width: 920px;
+}
+
+.modal-head-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
 }
 
 .modal h4 {

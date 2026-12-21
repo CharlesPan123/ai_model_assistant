@@ -11,6 +11,7 @@ import {
 const loading = ref(true)
 const error = ref('')
 const stats = ref(null)
+const showAttemptDetails = ref(false)
 
 async function load() {
   loading.value = true
@@ -57,10 +58,19 @@ onMounted(load)
 
     <template v-else-if="stats">
       <div class="stat-cards">
-        <div class="stat-card">
+        <div
+          class="stat-card stat-card-clickable"
+          role="button"
+          tabindex="0"
+          title="点击查看按厂商尝试明细"
+          @click="showAttemptDetails = true"
+          @keydown.enter.prevent="showAttemptDetails = true"
+          @keydown.space.prevent="showAttemptDetails = true"
+        >
           <span class="stat-label">总请求数</span>
           <strong class="stat-value">{{ formatNumber(stats.totals.requests) }}</strong>
           <span class="stat-sub">成功 {{ formatNumber(stats.totals.success) }} · 失败 {{ formatNumber(stats.totals.failed) }}</span>
+          <span class="stat-card-more">点击查看尝试明细 →</span>
         </div>
         <div class="stat-card">
           <span class="stat-label">成功率</span>
@@ -72,10 +82,19 @@ onMounted(load)
           <strong class="stat-value">{{ formatDuration(stats.totals.total_duration_ms) }}</strong>
           <span class="stat-sub">平均每次 {{ formatDuration(stats.totals.avg_duration_ms) }}</span>
         </div>
-        <div class="stat-card">
+        <div
+          class="stat-card stat-card-clickable"
+          role="button"
+          tabindex="0"
+          title="点击查看按厂商尝试明细"
+          @click="showAttemptDetails = true"
+          @keydown.enter.prevent="showAttemptDetails = true"
+          @keydown.space.prevent="showAttemptDetails = true"
+        >
           <span class="stat-label">失败切换次数</span>
           <strong class="stat-value">{{ formatNumber(stats.totals.failover_count) }}</strong>
           <span class="stat-sub">仅真实调用失败后切换，跳过冷却不计入</span>
+          <span class="stat-card-more">点击查看尝试明细 →</span>
         </div>
         <div class="stat-card">
           <span class="stat-label">Token 总用量</span>
@@ -117,40 +136,6 @@ onMounted(load)
               <td>{{ formatNumber(item.prompt_tokens) }}</td>
               <td>{{ formatNumber(item.completion_tokens) }}</td>
               <td>{{ formatNumber(item.total_tokens) }}</td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-
-      <h4 class="section-title">按厂商尝试明细 <span class="muted">（含切换经过的模型与每次耗时）</span></h4>
-      <div class="table-wrap">
-        <table class="data-table">
-          <thead>
-            <tr>
-              <th>厂商 / 模型</th>
-              <th>尝试次数</th>
-              <th>成功</th>
-              <th>失败</th>
-              <th>跳过</th>
-              <th>累计耗时</th>
-              <th>平均耗时</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-if="!stats.by_attempt || !stats.by_attempt.length">
-              <td colspan="7" class="empty-cell">暂无尝试明细</td>
-            </tr>
-            <tr v-for="item in stats.by_attempt" :key="`attempt:${item.provider}:${item.model}`">
-              <td>
-                <div class="strong-cell">{{ item.provider_name }}</div>
-                <code class="muted-code">{{ item.provider }} / {{ item.model }}</code>
-              </td>
-              <td>{{ formatNumber(item.attempts) }}</td>
-              <td><span class="badge badge-green">{{ formatNumber(item.success) }}</span></td>
-              <td><span class="badge badge-red">{{ formatNumber(item.error) }}</span></td>
-              <td><span class="badge badge-gray">{{ formatNumber(item.skipped) }}</span></td>
-              <td>{{ formatDuration(item.total_duration_ms) }}</td>
-              <td>{{ formatDuration(item.avg_duration_ms) }}</td>
             </tr>
           </tbody>
         </table>
@@ -248,5 +233,49 @@ onMounted(load)
         </table>
       </div>
     </template>
+
+    <div v-if="showAttemptDetails" class="modal-mask" @click.self="showAttemptDetails = false">
+      <div class="modal modal-xwide">
+        <div class="modal-head-row">
+          <div>
+            <h4>按厂商尝试明细</h4>
+            <p class="muted">含切换经过的模型与每次耗时</p>
+          </div>
+          <button class="ghost-btn" type="button" @click="showAttemptDetails = false">关闭</button>
+        </div>
+        <div v-if="stats" class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>厂商 / 模型</th>
+                <th>尝试次数</th>
+                <th>成功</th>
+                <th>失败</th>
+                <th>跳过</th>
+                <th>累计耗时</th>
+                <th>平均耗时</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-if="!stats.by_attempt || !stats.by_attempt.length">
+                <td colspan="7" class="empty-cell">暂无尝试明细</td>
+              </tr>
+              <tr v-for="item in stats.by_attempt" :key="`attempt:${item.provider}:${item.model}`">
+                <td>
+                  <div class="strong-cell">{{ item.provider_name }}</div>
+                  <code class="muted-code">{{ item.provider }} / {{ item.model }}</code>
+                </td>
+                <td>{{ formatNumber(item.attempts) }}</td>
+                <td><span class="badge badge-green">{{ formatNumber(item.success) }}</span></td>
+                <td><span class="badge badge-red">{{ formatNumber(item.error) }}</span></td>
+                <td><span class="badge badge-gray">{{ formatNumber(item.skipped) }}</span></td>
+                <td>{{ formatDuration(item.total_duration_ms) }}</td>
+                <td>{{ formatDuration(item.avg_duration_ms) }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
   </section>
 </template>

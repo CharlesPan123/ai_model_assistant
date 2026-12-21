@@ -285,16 +285,18 @@ def delete_config(conn: pymysql.connections.Connection, provider_id: str, actor:
 def get_api_key_for_fetch(
     conn: pymysql.connections.Connection, provider_id: str, user_id: int
 ) -> str:
-    """返回当前用户已保存的某厂商明文 Key（解密），未配置或解密失败时返回空串。
+    """返回当前用户已保存的某厂商明文 Key（解密），未配置、已停用或解密失败时返回空串。
 
     仅用于「拉取模型列表」时复用已保存密钥，避免用户在表单里重新填写；返回值不会下发前端。
+    已停用的厂商在停用期间不允许使用已保存的密钥。
     """
     definition = get_provider_def(provider_id)
     if definition is None:
         return ""
     with conn.cursor() as cursor:
         cursor.execute(
-            "SELECT api_key_cipher FROM provider_configs WHERE user_id = %s AND provider = %s",
+            "SELECT api_key_cipher FROM provider_configs "
+            "WHERE user_id = %s AND provider = %s AND enabled = 1",
             (user_id, definition.id),
         )
         row = cursor.fetchone()
@@ -308,8 +310,19 @@ def get_api_key_for_fetch(
 
 
 def load_candidates(conn: pymysql.connections.Connection, user_id: int) -> list[ModelCandidate]:
-    """读取当前用户的厂商配置并构造按优先级排序的模型候选列表（供该用户专属路由器使用）。"""
-    rows = _fetch_rows(conn, user_id)
+    """读取当前用户「已启用」的厂商配置并构造排序后的模型候选列表（供该用户专属路由器使用）。
+
+    停用（enabled=0）的厂商在数据库查询阶段就被过滤掉，绝不会被解密复用或提供给任何调用方。
+    """
+    with conn.cursor() as cursor:
+        cursor.execute(
+            """
+            SELECT * FROM provider_configs
+            WHERE user_id = %s AND enabled = 1
+            """,
+            (user_id,),
+        )
+        rows = {row["provider"]: row for row in cursor.fetchall()}
     configs: dict[str, dict] = {}
     for provider, row in rows.items():
         api_key = ""

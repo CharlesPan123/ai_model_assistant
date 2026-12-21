@@ -50,7 +50,12 @@ from . import __version__, api_keys, auth, claim_store, claim_tasks, db, provide
 from .api_keys import ApiKeyError
 from .auth import AuthError
 from .config import DatabaseConfig, load_dotenv
-from .model_router import AllModelsExhaustedError, ModelRouter, build_router
+from .model_router import (
+    AllModelsExhaustedError,
+    ModelRouter,
+    build_router,
+    router_signature,
+)
 from .claim_store import ClaimStoreError
 from .provider_configs import ProviderConfigError
 from .providers.registry import (
@@ -80,11 +85,18 @@ class AppContext:
     _router_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
 
     def get_router(self, conn: pymysql.connections.Connection, user_id: int) -> ModelRouter:
-        """获取该用户专属的路由器（按需从该用户自己的厂商配置构建）。"""
+        """获取该用户专属的路由器，并在每次请求前校验厂商配置是否已变化。
+
+        每次请求都会从数据库重新读取该用户的厂商配置：若启停状态 / 密钥 / 模型等
+        配置发生变化（包括由其他进程或直接修改数据库导致的变化），立即按最新配置
+        重建路由，保证已停用的厂商在停用期间绝不会被调用；配置未变化时复用原路由器，
+        保留已有的冷却与成功状态，其他路由逻辑不变。
+        """
+        candidates = provider_configs.load_candidates(conn, user_id)
+        signature = router_signature(candidates)
         with self._router_lock:
             router = self._routers.get(user_id)
-            if router is None:
-                candidates = provider_configs.load_candidates(conn, user_id)
+            if router is None or getattr(router, "signature", None) != signature:
                 router = self.router_factory(candidates)
                 self._routers[user_id] = router
             return router
@@ -100,6 +112,69 @@ class AppContext:
 
 def _is_truthy(value: str | None) -> bool:
     return (value or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _persist_usage_log(
+    conn: pymysql.connections.Connection,
+    db_config: DatabaseConfig,
+    **fields: object,
+) -> bool:
+    """写入调用日志；模型调用耗时较长时原连接可能已失效，失败后用新连接重试一次。
+
+    日志写入失败时只打印异常并返回 False，不阻断已经成功的模型回复。
+    """
+    try:
+        usage.log_request(conn, **fields)  # type: ignore[arg-type]
+        return True
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        traceback.print_exc()
+    retry_conn = None
+    try:
+        retry_conn = db.connect(db_config)
+        usage.log_request(retry_conn, **fields)  # type: ignore[arg-type]
+        return True
+    except Exception:
+        traceback.print_exc()
+        return False
+    finally:
+        if retry_conn is not None:
+            try:
+                retry_conn.close()
+            except Exception:
+                pass
+
+
+def _touch_last_used_safely(
+    conn: pymysql.connections.Connection,
+    db_config: DatabaseConfig,
+    key_id: str,
+) -> None:
+    """更新 API Key 最后使用时间；原连接失效时换新连接重试，失败不影响主流程。"""
+    try:
+        api_keys.touch_last_used(conn, key_id)
+        return
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        traceback.print_exc()
+    retry_conn = None
+    try:
+        retry_conn = db.connect(db_config)
+        api_keys.touch_last_used(retry_conn, key_id)
+    except Exception:
+        traceback.print_exc()
+    finally:
+        if retry_conn is not None:
+            try:
+                retry_conn.close()
+            except Exception:
+                pass
 
 
 def normalize_messages(raw: object) -> tuple[list[dict] | None, str | None]:
@@ -542,6 +617,14 @@ def make_handler(app: AppContext) -> type[BaseHTTPRequestHandler]:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                 return
 
+            current_config = provider_configs.get_config(conn, definition.id, user["id"])
+            if current_config.get("has_key") and not current_config.get("enabled", True):
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": "该厂商已停用，停用期间不可用于拉取模型，请先启用后再试"},
+                )
+                return
+
             base_url = str(data.get("base_url") or "").strip() or definition.default_base_url
             api_key = str(data.get("api_key") or "").strip()
             if not api_key:
@@ -648,7 +731,6 @@ def make_handler(app: AppContext) -> type[BaseHTTPRequestHandler]:
             record = self._require_api_key(conn)
             if record is None:
                 return
-            router = self.context.get_router(conn, record["user_id"])
 
             started = time.perf_counter()
 
@@ -667,8 +749,9 @@ def make_handler(app: AppContext) -> type[BaseHTTPRequestHandler]:
             ) -> None:
                 """每一次进入本接口的请求都留痕（成功/失败一致记录）。"""
                 duration_ms = max(0, int(round((time.perf_counter() - started) * 1000)))
-                usage.log_request(
+                _persist_usage_log(
                     conn,
+                    self.context.db_config,
                     user_id=record["user_id"],
                     api_key_id=record["id"],
                     provider=provider,
@@ -683,6 +766,25 @@ def make_handler(app: AppContext) -> type[BaseHTTPRequestHandler]:
                     total_tokens=total_tokens,
                     error=error,
                 )
+
+            try:
+                router = self.context.get_router(conn, record["user_id"])
+            except Exception as exc:  # 加载配置失败也留痕
+                _touch_last_used_safely(conn, self.context.db_config, record["id"])
+                log_call(status="failed", error=f"加载模型路由失败：{exc}")
+                self._send_openai_error(
+                    HTTPStatus.INTERNAL_SERVER_ERROR,
+                    "服务内部错误",
+                    "server_error",
+                    "internal_error",
+                )
+                return
+
+            # 结束鉴权 / 读取配置产生的只读事务，避免长耗时模型调用期间连接状态过期
+            try:
+                conn.commit()
+            except Exception:
+                pass
 
             try:
                 data = self._read_json()
@@ -704,7 +806,7 @@ def make_handler(app: AppContext) -> type[BaseHTTPRequestHandler]:
             try:
                 result = router.route(messages)
             except AllModelsExhaustedError as exc:  # noqa: PERF203
-                api_keys.touch_last_used(conn, record["id"])
+                _touch_last_used_safely(conn, self.context.db_config, record["id"])
                 log_call(
                     status="failed",
                     failover_count=exc.failover_count,
@@ -720,7 +822,7 @@ def make_handler(app: AppContext) -> type[BaseHTTPRequestHandler]:
                 )
                 return
             except Exception as exc:  # 未预期异常也留痕，避免这次请求凭空消失
-                api_keys.touch_last_used(conn, record["id"])
+                _touch_last_used_safely(conn, self.context.db_config, record["id"])
                 log_call(status="failed", error=f"内部错误：{exc}")
                 self._send_openai_error(
                     HTTPStatus.INTERNAL_SERVER_ERROR,
@@ -730,7 +832,7 @@ def make_handler(app: AppContext) -> type[BaseHTTPRequestHandler]:
                 )
                 return
 
-            api_keys.touch_last_used(conn, record["id"])
+            _touch_last_used_safely(conn, self.context.db_config, record["id"])
             log_call(
                 status="success",
                 provider=result.provider,

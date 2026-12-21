@@ -7,10 +7,11 @@ import urllib.request
 import pytest
 from http.server import ThreadingHTTPServer
 
+from ai_model_assistant import api_keys, auth, db, usage
 from ai_model_assistant.model_router import ModelRouter
 from ai_model_assistant.providers.base import ChatMessage, ChatResult, Provider, ProviderError
 from ai_model_assistant.providers.registry import ModelCandidate
-from ai_model_assistant.server import AppContext, make_handler
+from ai_model_assistant.server import AppContext, _persist_usage_log, make_handler
 
 
 class HttpClient:
@@ -410,3 +411,98 @@ def test_all_models_unavailable_returns_503_and_logs(server_env) -> None:
     assert stats["totals"]["requests"] == 1 and stats["totals"]["failed"] == 1
     assert stats["totals"]["failover_count"] == 1
     assert "耗尽" in stats["recent"][0]["error"]
+
+
+def test_disabled_provider_is_never_routed_even_after_out_of_band_db_change(
+    server_env, mysql_conn
+) -> None:
+    base_url, _, received = server_env
+    admin = HttpClient(base_url)
+    admin.request("POST", "/api/auth/register", {"username": "alice", "password": "secret123"})
+    configure_provider(admin, "zhipu", {"api_key": "k1", "models": "glm-4-flash"})
+    configure_provider(admin, "groq", {"api_key": "k2", "models": "llama-free"})
+    _, _, key_payload = admin.request("POST", "/api/keys", {"name": "k1"})
+    headers = {"Authorization": f"Bearer {key_payload['key']}"}
+    messages = {"messages": [{"role": "user", "content": "hi"}]}
+
+    # 正常请求：zhipu 失败后切换到 groq
+    status, _, payload = admin.request("POST", "/v1/chat/completions", messages, headers)
+    assert status == 200 and payload["provider"] == "groq"
+    assert [key for key, _ in received] == ["zhipu:glm-4-flash", "groq:llama-free"]
+
+    # 模拟其他进程 / 直接改库停用智谱（未经本进程 PUT 重建路由）
+    with mysql_conn.cursor() as cursor:
+        cursor.execute("UPDATE provider_configs SET enabled = 0 WHERE provider = 'zhipu'")
+    mysql_conn.commit()
+
+    received.clear()
+    status, _, payload = admin.request("POST", "/v1/chat/completions", messages, headers)
+    assert status == 200 and payload["provider"] == "groq"
+    # 停用期间智谱完全不会收到请求，也不出现在逐次尝试里
+    assert [key for key, _ in received] == ["groq:llama-free"]
+    status, _, stats = admin.request("GET", "/api/stats")
+    assert status == 200
+    assert all(a["provider"] != "zhipu" for a in stats["recent"][0]["attempts"])
+    status, _, payload = admin.request("GET", "/api/providers")
+    assert status == 200 and payload["total"] == 1
+    assert [m["provider"] for m in payload["models"]] == ["groq"]
+    # 对外提供的模型列表同样过滤掉已停用的智谱
+    status, _, payload = admin.request("GET", "/v1/models", headers=headers)
+    assert status == 200
+    assert {m["id"] for m in payload["data"]} == {"llama-free"}
+    assert all(m["owned_by"] != "zhipu" for m in payload["data"])
+
+    # 再停用唯一可用的 Groq 后，接口应返回 503 且尝试列表为空（绝不复用已停用渠道）
+    admin.request("PUT", "/api/provider-configs/groq", {"enabled": False})
+    received.clear()
+    status, _, payload = admin.request("POST", "/v1/chat/completions", messages, headers)
+    assert status == 503
+    assert payload["error"]["code"] == "all_models_exhausted"
+    assert payload["attempts"] == []
+    assert received == []
+    # 全部停用后对外模型列表应为空，不向任何调用方提供已停用模型
+    status, _, payload = admin.request("GET", "/v1/models", headers=headers)
+    assert status == 200 and payload["data"] == []
+
+
+def test_usage_log_retries_with_fresh_connection_after_stale_conn(
+    mysql_config, mysql_conn
+) -> None:
+    """长耗时模型调用后原数据库连接可能已失效，日志必须换新连接重试写入，避免成功调用漏统计。"""
+    user = auth.register_user(mysql_conn, "alice", "secret123")
+    item, _ = api_keys.create_key(mysql_conn, user["id"], "ai-work-flow")
+    dead_conn = db.connect(mysql_config)
+    dead_conn.close()
+
+    ok = _persist_usage_log(
+        dead_conn,
+        mysql_config,
+        user_id=user["id"],
+        api_key_id=item["id"],
+        provider="zhipu",
+        provider_name="智谱 BigModel",
+        model="glm-5.3-flash",
+        status="success",
+        duration_ms=1500,
+        failover_count=0,
+        attempts=[
+            {
+                "provider": "zhipu",
+                "provider_name": "智谱 BigModel",
+                "model": "glm-5.3-flash",
+                "status": "success",
+                "duration_ms": 1500,
+            }
+        ],
+        prompt_tokens=10,
+        completion_tokens=20,
+        total_tokens=30,
+        error="",
+    )
+    assert ok is True
+
+    stats = usage.get_stats(mysql_conn, user_id=user["id"])
+    assert stats["totals"]["requests"] == 1
+    assert stats["totals"]["success"] == 1
+    assert stats["recent"][0]["provider"] == "zhipu"
+    assert stats["recent"][0]["status"] == "success"

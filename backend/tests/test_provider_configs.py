@@ -84,6 +84,10 @@ def test_update_keeps_key_unless_cleared(mysql_conn) -> None:
     assert disabled["enabled"] is False
     assert disabled["has_key"] is True
     assert provider_configs.load_candidates(mysql_conn, admin["id"]) == []
+    # 停用期间已保存的密钥不允许被任何调用复用
+    assert provider_configs.get_api_key_for_fetch(mysql_conn, "groq", admin["id"]) == ""
+    provider_configs.upsert_config(mysql_conn, "groq", admin, {"enabled": True})
+    assert provider_configs.get_api_key_for_fetch(mysql_conn, "groq", admin["id"]) == "gsk-original-9999"
 
     # 传空字符串也不清除，只有 clear_api_key=true 才清除
     kept = provider_configs.upsert_config(mysql_conn, "groq", admin, {"api_key": "   "})
@@ -399,3 +403,27 @@ def test_provider_config_endpoints_per_user_isolation_and_reload_router(config_s
     # 清除不存在的配置依然幂等返回成功
     status, payload = admin.request("DELETE", "/api/provider-configs/zhipu")
     assert status == 200
+
+
+def test_fetch_models_rejected_for_disabled_provider(config_server) -> None:
+    base_url, app = config_server
+    client = HttpClient(base_url)
+    client.request("POST", "/api/auth/register", {"username": "alice", "password": "secret123"})
+    status, _ = client.request(
+        "PUT", "/api/provider-configs/zhipu", {"api_key": "k-1234", "models": "glm-4-flash"}
+    )
+    assert status == 200
+    status, _ = client.request("PUT", "/api/provider-configs/zhipu", {"enabled": False})
+    assert status == 200
+
+    called = {"count": 0}
+
+    def fake_fetcher(base_url, api_key, provider):
+        called["count"] += 1
+        return []
+
+    app.models_fetcher = fake_fetcher
+    status, payload = client.request("POST", "/api/provider-configs/zhipu/fetch-models", {})
+    assert status == 400
+    assert "已停用" in payload["error"]
+    assert called["count"] == 0
