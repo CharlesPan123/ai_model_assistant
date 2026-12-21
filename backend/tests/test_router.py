@@ -114,12 +114,11 @@ def test_route_switches_on_quota_error_and_keeps_context() -> None:
     # 两个渠道收到的上下文完全一致
     assert recorder[0][1] == MESSAGES and recorder[1][1] == MESSAGES
 
-    # 第二次请求：额度耗尽的 zhipu 处于冷却中，直接跳过，不再调用
+    # 第二次请求：历史成功的 groq 已进入缓存，直接优先使用，不再遍历前面的 zhipu
     clock.advance(10)
     second = router.route(MESSAGES)
     assert second.provider == "groq"
-    assert [a["status"] for a in second.attempts] == ["skipped", "success"]
-    assert second.attempts[0]["error_kind"] == "cooldown"
+    assert [a["status"] for a in second.attempts] == ["success"]
     assert len(recorder) == 3
 
     snapshot = router.snapshot()
@@ -185,7 +184,12 @@ def test_route_rate_limit_uses_retry_after_and_recovers_after_cooldown() -> None
     clock.advance(29)
     assert router.route(MESSAGES).provider == "groq"
     clock.advance(2)
-    # 冷却结束后 zhipu 恢复，优先被使用
+    # 历史成功的 groq 在缓存中，继续优先使用，避免重复尝试其它渠道
+    result = router.route(MESSAGES)
+    assert result.provider == "groq"
+    assert result.failover_count == 0
+    # 缓存清空后回到原有顺序：冷却结束的 zhipu 恢复优先
+    router.set_preferred_key(None)
     result = router.route(MESSAGES)
     assert result.provider == "zhipu"
     assert result.failover_count == 0
@@ -243,3 +247,127 @@ def test_route_with_no_candidates() -> None:
     assert exc_info.value.attempts == []
     assert router.snapshot() == {"models": [], "total": 0, "available": 0}
     assert router.list_models() == []
+
+
+def test_success_cache_prefers_last_successful_candidate() -> None:
+    """历史成功的厂商/模型优先使用；失败时继续按原逻辑切换；停用后缓存清空。"""
+    clock = FakeClock()
+    recorder: list = []
+    c1 = make_candidate("zhipu", "glm-quota")
+    c2 = make_candidate("groq", "llama-free")
+    c3 = make_candidate("deepseek", "deepseek-chat")
+    server_error = lambda: ProviderError("server down", status=500, kind="server")  # noqa: E731
+    scripts = {
+        c1.key: [server_error(), server_error(), server_error()],
+        c2.key: ["ok", "ok", server_error()],
+        c3.key: ["ok", "ok", "ok"],
+    }
+    router = ModelRouter(
+        [c1, c2, c3],
+        provider_factory=lambda c: ScriptedProvider(c, scripts[c.key], recorder),
+        clock=clock,
+    )
+
+    # 第一次按原有顺序：zhipu 失败 → groq 成功，缓存 groq
+    first = router.route(MESSAGES)
+    assert first.provider == "groq"
+    assert [a["status"] for a in first.attempts] == ["error", "success"]
+    assert router.preferred_key == c2.key
+
+    # 第二次直接优先走缓存的 groq（不触碰仍可能可用的 zhipu）
+    clock.advance(5)
+    second = router.route(MESSAGES)
+    assert second.provider == "groq"
+    assert [a["status"] for a in second.attempts] == ["success"]
+    assert recorder[-1][0] == c2.key
+
+    # 缓存厂商失败后继续按原有顺序切换，并把缓存更新为新成功的厂商
+    clock.advance(20)
+    third = router.route(MESSAGES)
+    assert third.provider == "deepseek"
+    assert [a["status"] for a in third.attempts] == ["error", "error", "success"]
+    assert router.preferred_key == c3.key
+
+    # 历史缓存的厂商被停用（新候选列表不含该 key）时自动清空缓存
+    assert router.set_preferred_key(c1.key) is None
+    assert router.preferred_key == c1.key
+    router.set_preferred_key(c2.key)
+    assert router.preferred_key == c2.key
+    rebuilt = ModelRouter(
+        [c1, c3],
+        provider_factory=lambda c: ScriptedProvider(c, scripts[c.key], recorder),
+        clock=clock,
+    )
+    rebuilt.set_preferred_key(c2.key)
+    assert rebuilt.preferred_key is None
+
+
+def test_route_hooks_report_each_provider_attempt_and_cache_hit() -> None:
+    """路由钩子能实时上报调用开始 / 结束 / 跳过，并准确标记缓存命中。"""
+    clock = FakeClock()
+    recorder: list = []
+    events: list = []
+    c1 = make_candidate("zhipu", "glm-free")
+    c2 = make_candidate("groq", "llama-free")
+    scripts = {
+        c1.key: [ProviderError("额度已用完", status=429, kind="quota")],
+        c2.key: ["ok", "ok"],
+    }
+    router = ModelRouter(
+        [c1, c2],
+        provider_factory=lambda c: ScriptedProvider(c, scripts[c.key], recorder),
+        clock=clock,
+    )
+
+    def on_start(candidate, cache_hit):
+        events.append(("start", candidate.key, cache_hit))
+        return f"handle-{candidate.key}"
+
+    def on_finish(handle, candidate, attempt):
+        events.append(
+            ("finish", handle, candidate.key, attempt["status"], attempt["cache_hit"])
+        )
+
+    def on_skip(candidate, cache_hit, attempt):
+        events.append(("skip", candidate.key, cache_hit, attempt["error_kind"]))
+
+    router.route(
+        MESSAGES,
+        on_attempt_start=on_start,
+        on_attempt_finish=on_finish,
+        on_attempt_skip=on_skip,
+    )
+    assert events == [
+        ("start", c1.key, False),
+        ("finish", f"handle-{c1.key}", c1.key, "error", False),
+        ("start", c2.key, False),
+        ("finish", f"handle-{c2.key}", c2.key, "success", False),
+    ]
+
+    events.clear()
+    clock.advance(10)
+    router.route(
+        MESSAGES,
+        on_attempt_start=on_start,
+        on_attempt_finish=on_finish,
+        on_attempt_skip=on_skip,
+    )
+    assert events == [
+        ("start", c2.key, True),
+        ("finish", f"handle-{c2.key}", c2.key, "success", True),
+    ]
+
+    # 清空缓存后回到原顺序：冷却中的 zhipu 通过 skip 钩子上报，不再实际调用
+    events.clear()
+    router.set_preferred_key(None)
+    router.route(
+        MESSAGES,
+        on_attempt_start=on_start,
+        on_attempt_finish=on_finish,
+        on_attempt_skip=on_skip,
+    )
+    assert events == [
+        ("skip", c1.key, False, "quota"),
+        ("start", c2.key, False),
+        ("finish", f"handle-{c2.key}", c2.key, "success", False),
+    ]

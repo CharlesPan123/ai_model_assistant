@@ -11,7 +11,12 @@ from ai_model_assistant import api_keys, auth, db, usage
 from ai_model_assistant.model_router import ModelRouter
 from ai_model_assistant.providers.base import ChatMessage, ChatResult, Provider, ProviderError
 from ai_model_assistant.providers.registry import ModelCandidate
-from ai_model_assistant.server import AppContext, _persist_usage_log, make_handler
+from ai_model_assistant.server import (
+    AppContext,
+    _finish_usage_log,
+    _persist_usage_log,
+    make_handler,
+)
 
 
 class HttpClient:
@@ -470,6 +475,101 @@ def test_disabled_provider_is_never_routed_even_after_out_of_band_db_change(
     assert status == 200 and payload["data"] == []
 
 
+def test_usage_report_endpoint_records_external_workflow_calls(server_env) -> None:
+    base_url, _, _ = server_env
+    admin = HttpClient(base_url)
+    admin.request("POST", "/api/auth/register", {"username": "alice", "password": "secret123"})
+    _, _, key_payload = admin.request("POST", "/api/keys", {"name": "ai-work-flow"})
+    headers = {"Authorization": f"Bearer {key_payload['key']}"}
+
+    # 未鉴权不能上报
+    status, _, _ = admin.request("POST", "/api/usage/report", {"provider": "zhipu", "model": "x"})
+    assert status == 401
+
+    status, _, payload = admin.request(
+        "POST",
+        "/api/usage/report",
+        {
+            "provider": "zhipu",
+            "model": "glm-4.5",
+            "status": "success",
+            "duration_ms": 1200,
+            "prompt_tokens": 10,
+            "completion_tokens": 20,
+            "total_tokens": 30,
+            "attempts": [
+                {
+                    "provider": "zhipu",
+                    "provider_name": "智谱 BigModel",
+                    "model": "glm-4.5",
+                    "status": "success",
+                    "duration_ms": 1200,
+                }
+            ],
+        },
+        headers,
+    )
+    assert status == 201 and payload["ok"] is True
+
+    status, _, stats = admin.request("GET", "/api/stats")
+    assert status == 200
+    assert stats["totals"]["requests"] == 1
+    assert stats["totals"]["success"] == 1
+    assert stats["recent"][0]["provider"] == "zhipu"
+    assert stats["recent"][0]["provider_name"] == "智谱 BigModel"
+    assert stats["recent"][0]["model"] == "glm-4.5"
+    assert stats["recent"][0]["total_tokens"] == 30
+    assert stats["recent"][0]["attempts"][0]["status"] == "success"
+
+    # 非法状态与缺失模型字段都会被拒绝，不会写脏数据
+    status, _, _ = admin.request(
+        "POST", "/api/usage/report", {"provider": "zhipu", "model": "x", "status": "oops"}, headers
+    )
+    assert status == 400
+    status, _, _ = admin.request("POST", "/api/usage/report", {"provider": "zhipu"}, headers)
+    assert status == 400
+
+
+def test_cached_provider_call_is_recorded_in_recent_stats(server_env) -> None:
+    """命中成功缓存的厂商调用同样写入最近调用记录，并记录实际执行的厂商与模型。"""
+    base_url, _, received = server_env
+    admin = HttpClient(base_url)
+    admin.request("POST", "/api/auth/register", {"username": "alice", "password": "secret123"})
+    configure_provider(admin, "zhipu", {"api_key": "k1", "models": "glm-4-flash"})
+    configure_provider(admin, "groq", {"api_key": "k2", "models": "llama-free"})
+    status, _, key_payload = admin.request("POST", "/api/keys", {"name": "ai-work-flow"})
+    assert status == 201
+    headers = {"Authorization": f"Bearer {key_payload['key']}"}
+
+    messages = [{"role": "user", "content": "你好"}]
+    status, _, payload = admin.request(
+        "POST", "/v1/chat/completions", {"messages": messages}, headers
+    )
+    assert status == 200 and payload["provider"] == "groq"
+
+    # 第二次命中缓存：直接使用上一次成功的 groq，不再尝试 zhipu
+    received.clear()
+    status, _, payload = admin.request(
+        "POST", "/v1/chat/completions", {"messages": messages}, headers
+    )
+    assert status == 200 and payload["provider"] == "groq"
+    assert [key for key, _ in received] == ["groq:llama-free"]
+
+    status, _, stats = admin.request("GET", "/api/stats")
+    assert status == 200
+    assert stats["totals"]["requests"] == 2
+    assert stats["totals"]["success"] == 2
+    latest = stats["recent"][0]
+    assert latest["status"] == "success"
+    assert latest["provider"] == "groq"
+    assert latest["provider_name"] == "Groq"
+    assert latest["model"] == "llama-free"
+    assert latest["key_name"] == "ai-work-flow"
+    assert latest["attempts"][0]["status"] == "success"
+    assert latest["attempts"][0]["provider"] == "groq"
+    assert latest["attempts"][0]["cache_hit"] is True
+
+
 def test_usage_log_retries_with_fresh_connection_after_stale_conn(
     mysql_config, mysql_conn
 ) -> None:
@@ -511,3 +611,78 @@ def test_usage_log_retries_with_fresh_connection_after_stale_conn(
     assert stats["totals"]["success"] == 1
     assert stats["recent"][0]["provider"] == "zhipu"
     assert stats["recent"][0]["status"] == "success"
+
+
+def test_pending_log_updated_to_actual_provider_even_after_stale_conn(
+    mysql_config, mysql_conn
+) -> None:
+    """请求到达先记录「进行中」，结束后补齐实际执行的厂商；原连接失效也不能漏记。"""
+    user = auth.register_user(mysql_conn, "alice", "secret123")
+    item, _ = api_keys.create_key(mysql_conn, user["id"], "ai-work-flow")
+
+    log_id = usage.start_request(mysql_conn, user_id=user["id"], api_key_id=item["id"])
+    stats = usage.get_stats(mysql_conn, user_id=user["id"])
+    assert stats["totals"]["pending"] == 1
+    assert stats["recent"][0]["status"] == "pending"
+
+    dead_conn = db.connect(mysql_config)
+    dead_conn.close()
+    ok = _finish_usage_log(
+        dead_conn,
+        mysql_config,
+        log_id,
+        user_id=user["id"],
+        api_key_id=item["id"],
+        provider="zhipu",
+        provider_name="智谱 BigModel",
+        model="glm-4.5",
+        status="success",
+        duration_ms=900,
+        failover_count=0,
+        attempts=[
+            {
+                "provider": "zhipu",
+                "provider_name": "智谱 BigModel",
+                "model": "glm-4.5",
+                "status": "success",
+                "duration_ms": 900,
+            }
+        ],
+        prompt_tokens=1,
+        completion_tokens=2,
+        total_tokens=3,
+        error="",
+    )
+    assert ok is True
+
+    stats = usage.get_stats(mysql_conn, user_id=user["id"])
+    assert stats["totals"]["requests"] == 1
+    assert stats["totals"]["pending"] == 0
+    assert stats["totals"]["success"] == 1
+    assert stats["recent"][0]["provider"] == "zhipu"
+    assert stats["recent"][0]["model"] == "glm-4.5"
+    assert stats["recent"][0]["status"] == "success"
+
+    # 开始记录没写成功时，结束阶段仍会插入一条完整日志兜底
+    ok = _finish_usage_log(
+        mysql_conn,
+        mysql_config,
+        None,
+        user_id=user["id"],
+        api_key_id=item["id"],
+        provider="deepseek",
+        provider_name="DeepSeek",
+        model="deepseek-chat",
+        status="failed",
+        duration_ms=100,
+        failover_count=0,
+        attempts=[],
+        prompt_tokens=0,
+        completion_tokens=0,
+        total_tokens=0,
+        error="boom",
+    )
+    assert ok is True
+    stats = usage.get_stats(mysql_conn, user_id=user["id"])
+    assert stats["totals"]["requests"] == 2
+    assert stats["totals"]["failed"] == 1

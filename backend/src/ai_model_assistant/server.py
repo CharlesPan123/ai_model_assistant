@@ -54,12 +54,14 @@ from .model_router import (
     AllModelsExhaustedError,
     ModelRouter,
     build_router,
+    count_failovers,
     router_signature,
 )
 from .claim_store import ClaimStoreError
 from .provider_configs import ProviderConfigError
 from .providers.registry import (
     PROVIDER_DEFS,
+    PROVIDER_NAMES,
     ModelCandidate,
     ModelFetchError,
     fetch_models,
@@ -97,15 +99,22 @@ class AppContext:
         with self._router_lock:
             router = self._routers.get(user_id)
             if router is None or getattr(router, "signature", None) != signature:
+                preferred = router.preferred_key if router is not None else None
                 router = self.router_factory(candidates)
+                # 配置变化（如停用厂商）重建路由时保留成功缓存；若缓存厂商已不可用则自动清空
+                router.set_preferred_key(preferred)
                 self._routers[user_id] = router
             return router
 
     def reload_router(self, conn: pymysql.connections.Connection, user_id: int) -> ModelRouter:
         """该用户的厂商配置变更后，重建其专属路由器并保留其他用户的状态。"""
         with self._router_lock:
+            old_router = self._routers.get(user_id)
+            preferred = old_router.preferred_key if old_router is not None else None
             candidates = provider_configs.load_candidates(conn, user_id)
             router = self.router_factory(candidates)
+            # 停用/删除缓存厂商时 set_preferred_key 会自动清空该厂商的模型缓存
+            router.set_preferred_key(preferred)
             self._routers[user_id] = router
             return router
 
@@ -147,6 +156,234 @@ def _persist_usage_log(
                 except Exception:
                     pass
     return False
+
+
+def _start_usage_log(
+    conn: pymysql.connections.Connection,
+    db_config: DatabaseConfig,
+    *,
+    user_id: int,
+    api_key_id: str,
+) -> int | None:
+    """请求到达时立即写入一条「进行中」记录，失败时换新连接重试一次。"""
+    try:
+        return usage.start_request(conn, user_id=user_id, api_key_id=api_key_id)
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        traceback.print_exc()
+    retry_conn = None
+    try:
+        retry_conn = db.connect(db_config)
+        return usage.start_request(retry_conn, user_id=user_id, api_key_id=api_key_id)
+    except Exception:
+        traceback.print_exc()
+        return None
+    finally:
+        if retry_conn is not None:
+            try:
+                retry_conn.close()
+            except Exception:
+                pass
+
+
+def _finish_usage_log(
+    conn: pymysql.connections.Connection,
+    db_config: DatabaseConfig,
+    log_id: int | None,
+    **fields: object,
+) -> bool:
+    """补齐「进行中」记录的最终结果；原连接失效时换新连接重试，仍失败则插入一条完整日志兜底。"""
+    if log_id is not None:
+        update_fields = {
+            key: value
+            for key, value in fields.items()
+            if key not in {"user_id", "api_key_id"}
+        }
+        try:
+            usage.finish_request(conn, log_id, **update_fields)  # type: ignore[arg-type]
+            return True
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            traceback.print_exc()
+        for _ in range(2):
+            retry_conn = None
+            try:
+                retry_conn = db.connect(db_config)
+                usage.finish_request(retry_conn, log_id, **update_fields)  # type: ignore[arg-type]
+                return True
+            except Exception:
+                traceback.print_exc()
+            finally:
+                if retry_conn is not None:
+                    try:
+                        retry_conn.close()
+                    except Exception:
+                        pass
+    # 无法更新原记录（或开始记录写入失败）时，至少保证完整结果落库
+    return _persist_usage_log(conn, db_config, **fields)
+
+
+def _attempt_event_fields(
+    candidate: ModelCandidate, cache_hit: bool, attempt: dict
+) -> dict:
+    return {
+        "provider": candidate.provider,
+        "provider_name": candidate.provider_name,
+        "model": candidate.model,
+        "cache_hit": bool(cache_hit),
+        "status": str(attempt.get("status") or "error"),
+        "error_kind": str(attempt.get("error_kind") or ""),
+        "error": str(attempt.get("error") or ""),
+        "duration_ms": max(0, int(attempt.get("duration_ms") or 0)),
+        "prompt_tokens": max(0, int(attempt.get("prompt_tokens") or 0)),
+        "completion_tokens": max(0, int(attempt.get("completion_tokens") or 0)),
+        "total_tokens": max(0, int(attempt.get("total_tokens") or 0)),
+    }
+
+
+def _start_attempt_log(
+    conn: pymysql.connections.Connection,
+    db_config: DatabaseConfig,
+    *,
+    request_id: int | None,
+    candidate: ModelCandidate,
+    cache_hit: bool,
+) -> int | None:
+    """真正发起厂商调用前先写入「调用中」明细；失败换新连接重试。"""
+    if request_id is None:
+        return None
+    kwargs = {
+        "request_id": request_id,
+        "provider": candidate.provider,
+        "provider_name": candidate.provider_name,
+        "model": candidate.model,
+        "cache_hit": bool(cache_hit),
+    }
+    try:
+        return usage.start_attempt(conn, **kwargs)
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        traceback.print_exc()
+    for _ in range(2):
+        retry_conn = None
+        try:
+            retry_conn = db.connect(db_config)
+            return usage.start_attempt(retry_conn, **kwargs)
+        except Exception:
+            traceback.print_exc()
+        finally:
+            if retry_conn is not None:
+                try:
+                    retry_conn.close()
+                except Exception:
+                    pass
+    return None
+
+
+def _record_attempt_event(
+    conn: pymysql.connections.Connection,
+    db_config: DatabaseConfig,
+    *,
+    request_id: int | None,
+    candidate: ModelCandidate,
+    cache_hit: bool,
+    attempt: dict,
+) -> None:
+    """一次性写入已结束的厂商尝试（跳过，或开始记录写入失败时的兜底）。"""
+    if request_id is None:
+        return
+    fields = _attempt_event_fields(candidate, cache_hit, attempt)
+    try:
+        usage.log_attempt_event(conn, request_id=request_id, **fields)
+        return
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        traceback.print_exc()
+    for _ in range(2):
+        retry_conn = None
+        try:
+            retry_conn = db.connect(db_config)
+            usage.log_attempt_event(retry_conn, request_id=request_id, **fields)
+            return
+        except Exception:
+            traceback.print_exc()
+        finally:
+            if retry_conn is not None:
+                try:
+                    retry_conn.close()
+                except Exception:
+                    pass
+
+
+def _finish_attempt_log(
+    conn: pymysql.connections.Connection,
+    db_config: DatabaseConfig,
+    *,
+    attempt_id: int | None,
+    request_id: int | None,
+    candidate: ModelCandidate,
+    cache_hit: bool,
+    attempt: dict,
+) -> None:
+    """补齐厂商调用明细；原连接失效时换新连接重试，未创建明细时改为完整插入。"""
+    if attempt_id is None:
+        _record_attempt_event(
+            conn,
+            db_config,
+            request_id=request_id,
+            candidate=candidate,
+            cache_hit=cache_hit,
+            attempt=attempt,
+        )
+        return
+    fields = _attempt_event_fields(candidate, cache_hit, attempt)
+    update_fields = {
+        key: fields[key]
+        for key in (
+            "status",
+            "error_kind",
+            "error",
+            "duration_ms",
+            "prompt_tokens",
+            "completion_tokens",
+            "total_tokens",
+        )
+    }
+    try:
+        usage.finish_attempt(conn, attempt_id, **update_fields)
+        return
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        traceback.print_exc()
+    for _ in range(2):
+        retry_conn = None
+        try:
+            retry_conn = db.connect(db_config)
+            usage.finish_attempt(retry_conn, attempt_id, **update_fields)
+            return
+        except Exception:
+            traceback.print_exc()
+        finally:
+            if retry_conn is not None:
+                try:
+                    retry_conn.close()
+                except Exception:
+                    pass
 
 
 def _touch_last_used_safely(
@@ -423,6 +660,9 @@ def make_handler(app: AppContext) -> type[BaseHTTPRequestHandler]:
                 if path == "/api/keys":
                     self._post_key(conn)
                     return
+                if path == "/api/usage/report":
+                    self._post_usage_report(conn)
+                    return
                 if path.startswith("/api/provider-configs/") and path.endswith("/fetch-models"):
                     provider_id = unquote(path[len("/api/provider-configs/") : -len("/fetch-models")])
                     self._post_fetch_models(conn, provider_id)
@@ -542,6 +782,100 @@ def make_handler(app: AppContext) -> type[BaseHTTPRequestHandler]:
                 self._send_json(exc.status, {"error": exc.message})
                 return
             self._send_json(HTTPStatus.OK, {"ok": True})
+
+        # ---------- 外部调用记录上报 ----------
+
+        def _post_usage_report(self, conn: pymysql.connections.Connection) -> None:
+            """供无法经过 /v1/chat/completions 的外部工作流（如钉钉机器人）上报模型调用。
+
+            使用项目 API Key（Bearer sk-aima-...）鉴权，上报后立即写入 usage_logs，
+            统计页会在下一次自动刷新时显示。
+            """
+            record = self._require_api_key(conn)
+            if record is None:
+                return
+            try:
+                data = self._read_json()
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+
+            status = str(data.get("status") or "success").strip().lower()
+            if status not in {"success", "failed"}:
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST, {"error": "status 只能是 success 或 failed"}
+                )
+                return
+            provider = str(data.get("provider") or "").strip().lower()
+            model = str(data.get("model") or "").strip()
+            if not provider or not model:
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST, {"error": "provider 与 model 不能为空"}
+                )
+                return
+            provider_name = str(data.get("provider_name") or "").strip() or PROVIDER_NAMES.get(
+                provider, provider
+            )
+
+            attempts = data.get("attempts") or []
+            if not isinstance(attempts, list) or any(
+                not isinstance(item, dict) for item in attempts
+            ):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "attempts 必须是对象数组"})
+                return
+
+            def int_field(name: str) -> int:
+                raw = data.get(name, 0)
+                if raw in (None, ""):
+                    return 0
+                if isinstance(raw, bool):
+                    raise ValueError(f"{name} 必须是非负整数")
+                try:
+                    value = int(raw)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(f"{name} 必须是非负整数") from exc
+                if value < 0:
+                    raise ValueError(f"{name} 必须是非负整数")
+                return value
+
+            try:
+                duration_ms = int_field("duration_ms")
+                prompt_tokens = int_field("prompt_tokens")
+                completion_tokens = int_field("completion_tokens")
+                total_tokens = int_field("total_tokens")
+                if "failover_count" in data and data.get("failover_count") not in (None, ""):
+                    failover_count = int_field("failover_count")
+                else:
+                    failover_count = count_failovers(attempts)
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+
+            _touch_last_used_safely(conn, self.context.db_config, record["id"])
+            ok = _persist_usage_log(
+                conn,
+                self.context.db_config,
+                user_id=record["user_id"],
+                api_key_id=record["id"],
+                provider=provider,
+                provider_name=provider_name,
+                model=model,
+                status=status,
+                duration_ms=duration_ms,
+                failover_count=failover_count,
+                attempts=attempts,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                total_tokens=total_tokens,
+                error=str(data.get("error") or ""),
+            )
+            if not ok:
+                self._send_json(
+                    HTTPStatus.INTERNAL_SERVER_ERROR,
+                    {"error": "调用记录写入失败，请稍后重试上报"},
+                )
+                return
+            self._send_json(HTTPStatus.CREATED, {"ok": True})
 
         # ---------- 统计与渠道 ----------
 
@@ -752,6 +1086,17 @@ def make_handler(app: AppContext) -> type[BaseHTTPRequestHandler]:
                 return
 
             started = time.perf_counter()
+            # 到达即落一条「进行中」记录，模型返回后再补齐实际执行的厂商与结果
+            log_id = _start_usage_log(
+                conn,
+                self.context.db_config,
+                user_id=record["user_id"],
+                api_key_id=record["id"],
+            )
+            print(
+                f"[usage] chat start key={record['id']} log_id={log_id}",
+                flush=True,
+            )
 
             def log_call(
                 *,
@@ -768,9 +1113,10 @@ def make_handler(app: AppContext) -> type[BaseHTTPRequestHandler]:
             ) -> None:
                 """每一次进入本接口的请求都留痕（成功/失败一致记录）。"""
                 duration_ms = max(0, int(round((time.perf_counter() - started) * 1000)))
-                _persist_usage_log(
+                ok = _finish_usage_log(
                     conn,
                     self.context.db_config,
+                    log_id,
                     user_id=record["user_id"],
                     api_key_id=record["id"],
                     provider=provider,
@@ -784,6 +1130,11 @@ def make_handler(app: AppContext) -> type[BaseHTTPRequestHandler]:
                     completion_tokens=completion_tokens,
                     total_tokens=total_tokens,
                     error=error,
+                )
+                print(
+                    f"[usage] chat done log_id={log_id} status={status} "
+                    f"provider={provider} model={model} duration_ms={duration_ms} saved={ok}",
+                    flush=True,
                 )
 
             try:
@@ -822,8 +1173,47 @@ def make_handler(app: AppContext) -> type[BaseHTTPRequestHandler]:
                 )
                 return
 
+            def on_attempt_start(candidate: ModelCandidate, cache_hit: bool) -> object:
+                return _start_attempt_log(
+                    conn,
+                    self.context.db_config,
+                    request_id=log_id,
+                    candidate=candidate,
+                    cache_hit=cache_hit,
+                )
+
+            def on_attempt_finish(
+                attempt_id: object, candidate: ModelCandidate, attempt: dict
+            ) -> None:
+                _finish_attempt_log(
+                    conn,
+                    self.context.db_config,
+                    attempt_id=attempt_id if isinstance(attempt_id, int) else None,
+                    request_id=log_id,
+                    candidate=candidate,
+                    cache_hit=bool(attempt.get("cache_hit")),
+                    attempt=attempt,
+                )
+
+            def on_attempt_skip(
+                candidate: ModelCandidate, cache_hit: bool, attempt: dict
+            ) -> None:
+                _record_attempt_event(
+                    conn,
+                    self.context.db_config,
+                    request_id=log_id,
+                    candidate=candidate,
+                    cache_hit=cache_hit,
+                    attempt=attempt,
+                )
+
             try:
-                result = router.route(messages)
+                result = router.route(
+                    messages,
+                    on_attempt_start=on_attempt_start,
+                    on_attempt_finish=on_attempt_finish,
+                    on_attempt_skip=on_attempt_skip,
+                )
             except AllModelsExhaustedError as exc:  # noqa: PERF203
                 _touch_last_used_safely(conn, self.context.db_config, record["id"])
                 log_call(

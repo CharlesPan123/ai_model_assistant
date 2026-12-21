@@ -48,7 +48,7 @@ onMounted(() => {
   window.addEventListener('focus', refreshIfVisible)
   document.addEventListener('visibilitychange', onVisibilityChange)
   // 统计页保持打开时也会自动刷新，提问后无需手动刷新即可看到最新调用记录
-  refreshTimer = window.setInterval(refreshIfVisible, 8000)
+  refreshTimer = window.setInterval(refreshIfVisible, 5000)
 })
 
 onUnmounted(() => {
@@ -63,12 +63,24 @@ function providerLabel(item) {
   return item.provider_name || item.provider || '—'
 }
 
-const attemptStatusLabel = (status) =>
-  ({ success: '成功', error: '失败', skipped: '跳过' })[status] || status || '—'
-const attemptStatusClass = (status) =>
-  ({ success: 'badge-green', error: 'badge-red', skipped: 'badge-gray' })[status] || 'badge-gray'
+function activeAttempt(item) {
+  if (item.status !== 'pending' || !item.attempts || !item.attempts.length) return null
+  return item.attempts[item.attempts.length - 1]
+}
 
-onMounted(load)
+const attemptStatusLabel = (status) =>
+  ({ calling: '调用中', success: '成功', error: '失败', skipped: '跳过' })[status] || status || '—'
+const attemptStatusClass = (status) =>
+  ({
+    calling: 'badge-orange',
+    success: 'badge-green',
+    error: 'badge-red',
+    skipped: 'badge-gray',
+  })[status] || 'badge-gray'
+const callStatusLabel = (status) =>
+  ({ success: '成功', failed: '失败', pending: '进行中' })[status] || status || '—'
+const callStatusClass = (status) =>
+  ({ success: 'badge-green', failed: 'badge-red', pending: 'badge-orange' })[status] || 'badge-gray'
 </script>
 
 <template>
@@ -79,6 +91,7 @@ onMounted(load)
         <p class="muted">统计当前账户每个 API Key 使用了哪个厂家的模型、调用耗时与自动切换情况（仅自己可见）。</p>
       </div>
       <div class="panel-actions">
+        <span class="muted">每 5 秒自动刷新</span>
         <button class="ghost-btn" type="button" :disabled="loading || refreshing" @click="load()">
           {{ loading || refreshing ? '刷新中…' : '刷新' }}
         </button>
@@ -102,7 +115,10 @@ onMounted(load)
         >
           <span class="stat-label">总请求数</span>
           <strong class="stat-value">{{ formatNumber(stats.totals.requests) }}</strong>
-          <span class="stat-sub">成功 {{ formatNumber(stats.totals.success) }} · 失败 {{ formatNumber(stats.totals.failed) }}</span>
+          <span class="stat-sub">
+            成功 {{ formatNumber(stats.totals.success) }} · 失败 {{ formatNumber(stats.totals.failed) }}
+            <template v-if="stats.totals.pending"> · 进行中 {{ formatNumber(stats.totals.pending) }}</template>
+          </span>
           <span class="stat-card-more">点击查看尝试明细 →</span>
         </div>
         <div class="stat-card">
@@ -237,24 +253,34 @@ onMounted(load)
                   <div class="strong-cell">{{ providerLabel(item) }}</div>
                   <code class="muted-code">{{ item.model || '—' }}</code>
                 </template>
+                <template v-else-if="activeAttempt(item)">
+                  <div class="strong-cell">
+                    {{ activeAttempt(item).provider_name || activeAttempt(item).provider || '—' }}
+                  </div>
+                  <code class="muted-code">{{ activeAttempt(item).model || '—' }}</code>
+                  <span class="muted">调用中…</span>
+                </template>
+                <span v-else-if="item.status === 'pending'" class="muted">等待模型返回…</span>
                 <span v-else>—</span>
               </td>
               <td>
-                <span :class="['badge', item.status === 'success' ? 'badge-green' : 'badge-red']">
-                  {{ item.status === 'success' ? '成功' : '失败' }}
+                <span :class="['badge', callStatusClass(item.status)]">
+                  {{ callStatusLabel(item.status) }}
                 </span>
               </td>
-              <td class="nowrap-cell">{{ formatDuration(item.duration_ms) }}</td>
+              <td class="nowrap-cell">{{ item.status === 'pending' ? '—' : formatDuration(item.duration_ms) }}</td>
               <td>{{ formatNumber(item.failover_count) }}</td>
               <td class="attempts-cell">
                 <template v-if="item.attempts && item.attempts.length">
                   <div v-for="(attempt, index) in item.attempts" :key="index" class="attempt-line">
                     <span class="attempt-index">{{ index + 1 }}</span>
                     <span :class="['badge', attemptStatusClass(attempt.status)]">{{ attemptStatusLabel(attempt.status) }}</span>
+                    <span v-if="attempt.cache_hit" class="badge badge-blue">缓存命中</span>
                     <span class="attempt-provider">{{ attempt.provider_name || attempt.provider || '—' }}</span>
                     <code class="muted-code">{{ attempt.model || '—' }}</code>
-                    <span class="muted">{{ formatDuration(attempt.duration_ms) }}</span>
+                    <span class="muted">{{ attempt.status === 'calling' ? '调用中' : formatDuration(attempt.duration_ms) }}</span>
                     <span v-if="attempt.error_kind" class="muted" :title="attempt.error || ''">（{{ attempt.error_kind }}）</span>
+                    <span v-if="attempt.total_tokens" class="muted">{{ formatNumber(attempt.total_tokens) }} Token</span>
                   </div>
                 </template>
                 <span v-else class="muted">无逐次明细</span>
@@ -282,6 +308,7 @@ onMounted(load)
               <tr>
                 <th>厂商 / 模型</th>
                 <th>尝试次数</th>
+                <th>缓存命中</th>
                 <th>成功</th>
                 <th>失败</th>
                 <th>跳过</th>
@@ -291,7 +318,7 @@ onMounted(load)
             </thead>
             <tbody>
               <tr v-if="!stats.by_attempt || !stats.by_attempt.length">
-                <td colspan="7" class="empty-cell">暂无尝试明细</td>
+                <td colspan="8" class="empty-cell">暂无尝试明细</td>
               </tr>
               <tr v-for="item in stats.by_attempt" :key="`attempt:${item.provider}:${item.model}`">
                 <td>
@@ -299,6 +326,7 @@ onMounted(load)
                   <code class="muted-code">{{ item.provider }} / {{ item.model }}</code>
                 </td>
                 <td>{{ formatNumber(item.attempts) }}</td>
+                <td><span class="badge badge-blue">{{ formatNumber(item.cache_hits) }}</span></td>
                 <td><span class="badge badge-green">{{ formatNumber(item.success) }}</span></td>
                 <td><span class="badge badge-red">{{ formatNumber(item.error) }}</span></td>
                 <td><span class="badge badge-gray">{{ formatNumber(item.skipped) }}</span></td>

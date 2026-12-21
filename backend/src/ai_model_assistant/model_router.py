@@ -103,6 +103,8 @@ class ModelRouter:
         self.error_cooldown = error_cooldown
         self._lock = threading.Lock()
         self._state: dict[str, dict] = {}
+        # 成功缓存：记录最近一次真正成功返回的厂商/模型，下次请求优先使用
+        self._preferred_key: str | None = None
 
     @staticmethod
     def _default_factory(candidate: ModelCandidate) -> Provider:
@@ -111,6 +113,37 @@ class ModelRouter:
             api_key=candidate.api_key,
             model=candidate.model,
         )
+
+    # ---------- 成功缓存 ----------
+
+    @property
+    def preferred_key(self) -> str | None:
+        """当前缓存的「历史成功」候选 key（provider:model）。"""
+        with self._lock:
+            return self._preferred_key
+
+    def set_preferred_key(self, key: str | None) -> None:
+        """设置成功缓存；key 不在可用候选（如厂商被停用/删除）时自动清空。"""
+        with self._lock:
+            if key and any(candidate.key == key for candidate in self._candidates):
+                self._preferred_key = key
+            else:
+                self._preferred_key = None
+
+    def _ordered_candidates(self) -> list[ModelCandidate]:
+        """优先返回缓存中历史成功的候选，其余保持原有「免费 → 积分 → 付费」顺序。"""
+        with self._lock:
+            preferred = self._preferred_key
+        if not preferred:
+            return list(self._candidates)
+        preferred_candidates: list[ModelCandidate] = []
+        others: list[ModelCandidate] = []
+        for candidate in self._candidates:
+            if candidate.key == preferred:
+                preferred_candidates.append(candidate)
+            else:
+                others.append(candidate)
+        return preferred_candidates + others
 
     # ---------- 状态管理 ----------
 
@@ -155,6 +188,7 @@ class ModelRouter:
         error_kind: str,
         error: str,
         duration_ms: int,
+        cache_hit: bool = False,
     ) -> dict:
         return {
             "provider": candidate.provider,
@@ -164,30 +198,55 @@ class ModelRouter:
             "error_kind": error_kind,
             "error": error[:300],
             "duration_ms": duration_ms,
+            "cache_hit": cache_hit,
         }
+
+    @staticmethod
+    def _fire_hook(hook, *args) -> object:
+        """上报钩子异常绝不影响模型调用本身。"""
+        if hook is None:
+            return None
+        try:
+            return hook(*args)
+        except Exception:
+            return None
 
     # ---------- 路由 ----------
 
-    def route(self, messages: list[ChatMessage]) -> RouteResult:
+    def route(
+        self,
+        messages: list[ChatMessage],
+        *,
+        on_attempt_start: Callable[[ModelCandidate, bool], object] | None = None,
+        on_attempt_finish: Callable[[object, ModelCandidate, dict], None] | None = None,
+        on_attempt_skip: Callable[[ModelCandidate, bool, dict], None] | None = None,
+    ) -> RouteResult:
         attempts: list[dict] = []
         now = self._clock()
+        preferred = self.preferred_key
 
-        for candidate in self._candidates:
+        for candidate in self._ordered_candidates():
+            cache_hit = preferred is not None and candidate.key == preferred
             state = self._get_state(candidate.key)
 
             if candidate.free_until is not None and now >= candidate.free_until:
-                attempts.append(
-                    self._attempt(candidate, "skipped", "free_expired", FREE_EXPIRED_MESSAGE, 0)
+                attempt = self._attempt(
+                    candidate, "skipped", "free_expired", FREE_EXPIRED_MESSAGE, 0, cache_hit
                 )
+                attempts.append(attempt)
+                self._fire_hook(on_attempt_skip, candidate, cache_hit, attempt)
                 continue
 
             cooldown_until = float(state.get("cooldown_until") or 0.0)
             if cooldown_until > now:
                 message = state.get("last_error") or "模型冷却中"
                 kind = state.get("last_error_kind") or "cooldown"
-                attempts.append(self._attempt(candidate, "skipped", "cooldown", message, 0))
+                attempt = self._attempt(candidate, "skipped", kind, message, 0, cache_hit)
+                attempts.append(attempt)
+                self._fire_hook(on_attempt_skip, candidate, cache_hit, attempt)
                 continue
 
+            handle = self._fire_hook(on_attempt_start, candidate, cache_hit)
             started = self._monotonic()
             try:
                 provider = self._factory(candidate)
@@ -197,26 +256,45 @@ class ModelRouter:
                 kind = exc.kind or "unknown"
                 cooldown = self._cooldown_for(exc)
                 self._mark_failure(candidate.key, kind, str(exc), self._clock(), cooldown)
-                attempts.append(self._attempt(candidate, "error", kind, str(exc), duration_ms))
+                attempt = self._attempt(
+                    candidate, "error", kind, str(exc), duration_ms, cache_hit
+                )
+                attempts.append(attempt)
+                self._fire_hook(on_attempt_finish, handle, candidate, attempt)
                 continue
             except Exception as exc:  # 防御性处理：单个渠道的意外异常不影响切换
                 duration_ms = max(0, int(round((self._monotonic() - started) * 1000)))
                 self._mark_failure(candidate.key, "unexpected", str(exc), self._clock(), self.error_cooldown)
-                attempts.append(self._attempt(candidate, "error", "unexpected", str(exc), duration_ms))
+                attempt = self._attempt(
+                    candidate, "error", "unexpected", str(exc), duration_ms, cache_hit
+                )
+                attempts.append(attempt)
+                self._fire_hook(on_attempt_finish, handle, candidate, attempt)
                 continue
 
             duration_ms = max(0, int(round((self._monotonic() - started) * 1000)))
             self._mark_success(candidate.key, self._clock())
-            attempts.append(self._attempt(candidate, "success", "", "", duration_ms))
+            with self._lock:
+                # 实际成功的厂商/模型写入缓存，后续请求优先复用它
+                self._preferred_key = candidate.key
+            prompt_tokens = int(result.prompt_tokens or 0)
+            completion_tokens = int(result.completion_tokens or 0)
+            total_tokens = int(result.total_tokens or 0)
+            attempt = self._attempt(candidate, "success", "", "", duration_ms, cache_hit)
+            attempt["prompt_tokens"] = prompt_tokens
+            attempt["completion_tokens"] = completion_tokens
+            attempt["total_tokens"] = total_tokens
+            attempts.append(attempt)
+            self._fire_hook(on_attempt_finish, handle, candidate, attempt)
             return RouteResult(
                 content=result.content,
                 provider=candidate.provider,
                 provider_name=candidate.provider_name,
                 model=result.model or candidate.model,
                 finish_reason=result.finish_reason or "stop",
-                prompt_tokens=int(result.prompt_tokens or 0),
-                completion_tokens=int(result.completion_tokens or 0),
-                total_tokens=int(result.total_tokens or 0),
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                total_tokens=total_tokens,
                 attempts=attempts,
                 failover_count=count_failovers(attempts),
             )

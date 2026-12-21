@@ -13,7 +13,15 @@ from ai_model_assistant.config import DatabaseConfig, load_dotenv
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 
-TABLES = ("usage_logs", "sessions", "api_keys", "provider_configs", "claim_tasks", "users")
+TABLES = (
+    "usage_attempts",
+    "usage_logs",
+    "sessions",
+    "api_keys",
+    "provider_configs",
+    "claim_tasks",
+    "users",
+)
 
 
 def make_test_db_config() -> DatabaseConfig:

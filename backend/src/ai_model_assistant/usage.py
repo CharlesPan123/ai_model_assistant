@@ -81,6 +81,7 @@ def analyze_attempts(rows: list[dict]) -> dict:
                     "success": 0,
                     "error": 0,
                     "skipped": 0,
+                    "cache_hits": 0,
                     "total_duration_ms": 0,
                 },
             )
@@ -90,6 +91,8 @@ def analyze_attempts(rows: list[dict]) -> dict:
             status = str(item.get("status") or "")
             if status in ("success", "error", "skipped"):
                 bucket[status] += 1
+            if item.get("cache_hit"):
+                bucket["cache_hits"] += 1
             bucket["total_duration_ms"] += max(0, int(item.get("duration_ms") or 0))
 
     by_attempt = []
@@ -165,6 +168,238 @@ def log_request(
     return log_id
 
 
+def start_request(
+    conn: pymysql.connections.Connection,
+    *,
+    user_id: int,
+    api_key_id: str,
+) -> int:
+    """请求进入统一接口时先写入一条「进行中」记录，返回日志 ID。
+
+    这样即使模型调用耗时较长或进程异常退出，统计页也能实时看到这次请求，
+    模型返回后再由 finish_request 补齐实际执行的厂商、模型、耗时与结果。
+    """
+    with conn.cursor() as cursor:
+        cursor.execute(
+            """
+            INSERT INTO usage_logs (
+                user_id, api_key_id, provider, provider_name, model, status,
+                duration_ms, failover_count, attempts_json,
+                prompt_tokens, completion_tokens, total_tokens, error, created_at
+            ) VALUES (%s, %s, '', '', '', 'pending', 0, 0, '[]', 0, 0, 0, '', %s)
+            """,
+            (user_id, api_key_id, epoch_to_db(time.time())),
+        )
+        log_id = cursor.lastrowid
+    conn.commit()
+    return int(log_id)
+
+
+def finish_request(
+    conn: pymysql.connections.Connection,
+    log_id: int,
+    *,
+    provider: str,
+    provider_name: str,
+    model: str,
+    status: str,
+    duration_ms: int,
+    failover_count: int,
+    attempts: list[dict],
+    prompt_tokens: int = 0,
+    completion_tokens: int = 0,
+    total_tokens: int = 0,
+    error: str = "",
+) -> None:
+    """补齐「进行中」记录的最终结果（记录实际执行的厂商与模型）。"""
+    with conn.cursor() as cursor:
+        cursor.execute(
+            """
+            UPDATE usage_logs SET
+                provider = %s, provider_name = %s, model = %s, status = %s,
+                duration_ms = %s, failover_count = %s, attempts_json = %s,
+                prompt_tokens = %s, completion_tokens = %s, total_tokens = %s,
+                error = %s
+            WHERE id = %s
+            """,
+            (
+                provider[:32],
+                provider_name[:64],
+                model[:128],
+                status,
+                max(0, int(duration_ms)),
+                max(0, int(failover_count)),
+                json.dumps(attempts, ensure_ascii=False),
+                max(0, int(prompt_tokens)),
+                max(0, int(completion_tokens)),
+                max(0, int(total_tokens)),
+                _truncate(error or "", 500),
+                log_id,
+            ),
+        )
+    conn.commit()
+
+
+def start_attempt(
+    conn: pymysql.connections.Connection,
+    *,
+    request_id: int,
+    provider: str,
+    provider_name: str,
+    model: str,
+    cache_hit: bool = False,
+) -> int:
+    """真正调用某厂商模型前先写入一条「调用中」明细，返回明细 ID。"""
+    with conn.cursor() as cursor:
+        cursor.execute(
+            """
+            INSERT INTO usage_attempts (
+                request_id, provider, provider_name, model, cache_hit, status,
+                error_kind, error, duration_ms, prompt_tokens, completion_tokens,
+                total_tokens, created_at, finished_at
+            ) VALUES (%s, %s, %s, %s, %s, 'calling', '', '', 0, 0, 0, 0, %s, NULL)
+            """,
+            (
+                request_id,
+                provider[:32],
+                provider_name[:64],
+                model[:128],
+                1 if cache_hit else 0,
+                epoch_to_db(time.time()),
+            ),
+        )
+        attempt_id = cursor.lastrowid
+    conn.commit()
+    return int(attempt_id)
+
+
+def finish_attempt(
+    conn: pymysql.connections.Connection,
+    attempt_id: int,
+    *,
+    status: str,
+    error_kind: str = "",
+    error: str = "",
+    duration_ms: int = 0,
+    prompt_tokens: int = 0,
+    completion_tokens: int = 0,
+    total_tokens: int = 0,
+) -> None:
+    """补齐某条厂商调用明细的最终状态、耗时与 Token。"""
+    with conn.cursor() as cursor:
+        cursor.execute(
+            """
+            UPDATE usage_attempts SET
+                status = %s, error_kind = %s, error = %s, duration_ms = %s,
+                prompt_tokens = %s, completion_tokens = %s, total_tokens = %s,
+                finished_at = %s
+            WHERE id = %s
+            """,
+            (
+                status[:16],
+                error_kind[:32],
+                _truncate(error or "", 500),
+                max(0, int(duration_ms)),
+                max(0, int(prompt_tokens)),
+                max(0, int(completion_tokens)),
+                max(0, int(total_tokens)),
+                epoch_to_db(time.time()),
+                attempt_id,
+            ),
+        )
+    conn.commit()
+
+
+def log_attempt_event(
+    conn: pymysql.connections.Connection,
+    *,
+    request_id: int,
+    provider: str,
+    provider_name: str,
+    model: str,
+    status: str,
+    cache_hit: bool = False,
+    error_kind: str = "",
+    error: str = "",
+    duration_ms: int = 0,
+    prompt_tokens: int = 0,
+    completion_tokens: int = 0,
+    total_tokens: int = 0,
+) -> int:
+    """一次性写入已结束的厂商尝试（如未真正发起请求的 skipped 记录）。"""
+    now = epoch_to_db(time.time())
+    with conn.cursor() as cursor:
+        cursor.execute(
+            """
+            INSERT INTO usage_attempts (
+                request_id, provider, provider_name, model, cache_hit, status,
+                error_kind, error, duration_ms, prompt_tokens, completion_tokens,
+                total_tokens, created_at, finished_at
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            """,
+            (
+                request_id,
+                provider[:32],
+                provider_name[:64],
+                model[:128],
+                1 if cache_hit else 0,
+                status[:16],
+                error_kind[:32],
+                _truncate(error or "", 500),
+                max(0, int(duration_ms)),
+                max(0, int(prompt_tokens)),
+                max(0, int(completion_tokens)),
+                max(0, int(total_tokens)),
+                now,
+                now,
+            ),
+        )
+        attempt_id = cursor.lastrowid
+    conn.commit()
+    return int(attempt_id)
+
+
+def _format_attempt_row(row: dict) -> dict:
+    provider = str(row.get("provider") or "")
+    return {
+        "provider": provider,
+        "provider_name": str(row.get("provider_name") or "")
+        or PROVIDER_NAMES.get(provider, provider),
+        "model": str(row.get("model") or ""),
+        "status": str(row.get("status") or ""),
+        "error_kind": str(row.get("error_kind") or ""),
+        "error": str(row.get("error") or ""),
+        "duration_ms": max(0, int(row.get("duration_ms") or 0)),
+        "cache_hit": bool(row.get("cache_hit")),
+        "prompt_tokens": int(row.get("prompt_tokens") or 0),
+        "completion_tokens": int(row.get("completion_tokens") or 0),
+        "total_tokens": int(row.get("total_tokens") or 0),
+        "created_at": db_to_epoch(row.get("created_at")),
+        "finished_at": db_to_epoch(row.get("finished_at")),
+    }
+
+
+def _normalize_attempt_item(item: dict) -> dict:
+    """兼容历史 / 外部上报仅存于 attempts_json 的逐次明细。"""
+    provider = str(item.get("provider") or "")
+    return {
+        "provider": provider,
+        "provider_name": str(item.get("provider_name") or "")
+        or PROVIDER_NAMES.get(provider, provider),
+        "model": str(item.get("model") or ""),
+        "status": str(item.get("status") or ""),
+        "error_kind": str(item.get("error_kind") or ""),
+        "error": str(item.get("error") or ""),
+        "duration_ms": max(0, int(item.get("duration_ms") or 0)),
+        "cache_hit": bool(item.get("cache_hit")),
+        "prompt_tokens": int(item.get("prompt_tokens") or 0),
+        "completion_tokens": int(item.get("completion_tokens") or 0),
+        "total_tokens": int(item.get("total_tokens") or 0),
+        "created_at": None,
+        "finished_at": None,
+    }
+
+
 def _build_filters(user_id: int | None, api_key_id: str | None) -> tuple[str, list[Any]]:
     clauses: list[str] = []
     params: list[Any] = []
@@ -191,6 +426,33 @@ def get_stats(
         return condition.replace("__ALIAS__.", f"{alias}."), params
 
     with conn.cursor() as cursor:
+        # 清理异常中断遗留的「进行中」记录（超过 1 小时仍未完成，视为超时或服务重启）
+        cursor.execute(
+            """
+            UPDATE usage_logs
+            SET status = 'failed',
+                error = CASE WHEN error = '' THEN %s ELSE error END
+            WHERE status = 'pending' AND created_at < UTC_TIMESTAMP() - INTERVAL 1 HOUR
+            """,
+            ("调用未完成（服务重启或超时）",),
+        )
+        if cursor.rowcount:
+            conn.commit()
+        # 同理清理异常中断遗留的「调用中」厂商明细
+        cursor.execute(
+            """
+            UPDATE usage_attempts
+            SET status = 'error',
+                error_kind = CASE WHEN error_kind = '' THEN 'timeout' ELSE error_kind END,
+                error = CASE WHEN error = '' THEN %s ELSE error END,
+                finished_at = COALESCE(finished_at, UTC_TIMESTAMP())
+            WHERE status = 'calling' AND created_at < UTC_TIMESTAMP() - INTERVAL 1 HOUR
+            """,
+            ("调用未完成（服务重启或超时）",),
+        )
+        if cursor.rowcount:
+            conn.commit()
+
         condition, params = where("l")
 
         # 先取回筛选范围内所有日志的明细，用于重算切换次数与逐次尝试统计（兼容历史错误数据）
@@ -211,7 +473,8 @@ def get_stats(
             SELECT
                 COUNT(*) AS requests,
                 COALESCE(SUM(CASE WHEN l.status = 'success' THEN 1 ELSE 0 END), 0) AS success,
-                COALESCE(SUM(CASE WHEN l.status = 'success' THEN 0 ELSE 1 END), 0) AS failed,
+                COALESCE(SUM(CASE WHEN l.status = 'failed' THEN 1 ELSE 0 END), 0) AS failed,
+                COALESCE(SUM(CASE WHEN l.status = 'pending' THEN 1 ELSE 0 END), 0) AS pending,
                 COALESCE(SUM(l.duration_ms), 0) AS total_duration_ms,
                 COALESCE(SUM(l.failover_count), 0) AS failover_count,
                 COALESCE(SUM(l.prompt_tokens), 0) AS prompt_tokens,
@@ -227,6 +490,7 @@ def get_stats(
             "requests": int(totals_row.get("requests") or 0),
             "success": int(totals_row.get("success") or 0),
             "failed": int(totals_row.get("failed") or 0),
+            "pending": int(totals_row.get("pending") or 0),
             "total_duration_ms": int(totals_row.get("total_duration_ms") or 0),
             "failover_count": int(totals_row.get("failover_count") or 0),
             "prompt_tokens": int(totals_row.get("prompt_tokens") or 0),
@@ -358,29 +622,58 @@ def get_stats(
             """,
             params + [max(1, min(int(recent_limit), 200))],
         )
-        recent = [
-            {
-                "id": row["id"],
-                "user_id": row["user_id"],
-                "username": row["username"] or "未知",
-                "api_key_id": row["api_key_id"],
-                "key_name": row["key_name"] or "(已删除)",
-                "provider": row["provider"],
-                "provider_name": row["provider_name"]
-                or PROVIDER_NAMES.get(row["provider"], row["provider"]),
-                "model": row["model"],
-                "status": row["status"],
-                "duration_ms": int(row["duration_ms"] or 0),
-                "failover_count": analysis["failover_by_id"].get(row["id"], 0),
-                "prompt_tokens": int(row["prompt_tokens"] or 0),
-                "completion_tokens": int(row["completion_tokens"] or 0),
-                "total_tokens": int(row["total_tokens"] or 0),
-                "error": row["error"],
-                "created_at": db_to_epoch(row["created_at"]),
-                "attempts": analysis["attempts_by_id"].get(row["id"], []),
-            }
-            for row in cursor.fetchall()
-        ]
+        recent_rows = cursor.fetchall() or []
+        attempts_by_request: dict[object, list[dict]] = {}
+        request_ids = [row["id"] for row in recent_rows]
+        if request_ids:
+            placeholders = ", ".join(["%s"] * len(request_ids))
+            cursor.execute(
+                f"""
+                SELECT request_id, provider, provider_name, model, cache_hit, status,
+                       error_kind, error, duration_ms, prompt_tokens, completion_tokens,
+                       total_tokens, created_at, finished_at
+                FROM usage_attempts
+                WHERE request_id IN ({placeholders})
+                ORDER BY id ASC
+                """,
+                request_ids,
+            )
+            for attempt_row in cursor.fetchall() or []:
+                attempts_by_request.setdefault(attempt_row["request_id"], []).append(
+                    _format_attempt_row(attempt_row)
+                )
+        recent = []
+        for row in recent_rows:
+            attempts = attempts_by_request.get(row["id"])
+            if not attempts:
+                # 历史记录或外部上报只有 attempts_json，兼容展示
+                attempts = [
+                    _normalize_attempt_item(item)
+                    for item in analysis["attempts_by_id"].get(row["id"], [])
+                    if isinstance(item, dict)
+                ]
+            recent.append(
+                {
+                    "id": row["id"],
+                    "user_id": row["user_id"],
+                    "username": row["username"] or "未知",
+                    "api_key_id": row["api_key_id"],
+                    "key_name": row["key_name"] or "(已删除)",
+                    "provider": row["provider"],
+                    "provider_name": row["provider_name"]
+                    or PROVIDER_NAMES.get(row["provider"], row["provider"]),
+                    "model": row["model"],
+                    "status": row["status"],
+                    "duration_ms": int(row["duration_ms"] or 0),
+                    "failover_count": analysis["failover_by_id"].get(row["id"], 0),
+                    "prompt_tokens": int(row["prompt_tokens"] or 0),
+                    "completion_tokens": int(row["completion_tokens"] or 0),
+                    "total_tokens": int(row["total_tokens"] or 0),
+                    "error": row["error"],
+                    "created_at": db_to_epoch(row["created_at"]),
+                    "attempts": attempts,
+                }
+            )
 
     return {
         "totals": totals,

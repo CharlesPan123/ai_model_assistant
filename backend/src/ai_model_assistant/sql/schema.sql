@@ -66,6 +66,28 @@ CREATE TABLE IF NOT EXISTS usage_logs (
     CONSTRAINT fk_usage_api_key FOREIGN KEY (api_key_id) REFERENCES api_keys (id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='API 调用用量日志表';
 
+CREATE TABLE IF NOT EXISTS usage_attempts (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT COMMENT '厂商调用明细ID',
+    request_id BIGINT UNSIGNED NOT NULL COMMENT '所属请求日志ID（usage_logs.id）',
+    provider VARCHAR(32) NOT NULL DEFAULT '' COMMENT '厂商标识',
+    provider_name VARCHAR(64) NOT NULL DEFAULT '' COMMENT '厂商名称',
+    model VARCHAR(128) NOT NULL DEFAULT '' COMMENT '模型名称',
+    cache_hit TINYINT(1) NOT NULL DEFAULT 0 COMMENT '是否命中历史成功缓存：1是 0否',
+    status VARCHAR(16) NOT NULL DEFAULT 'calling' COMMENT '状态：calling调用中 success成功 error失败 skipped跳过',
+    error_kind VARCHAR(32) NOT NULL DEFAULT '' COMMENT '错误类型（quota/auth/rate_limit/server/cooldown/free_expired等）',
+    error VARCHAR(500) NOT NULL DEFAULT '' COMMENT '错误信息',
+    duration_ms INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '本厂商调用耗时（毫秒）',
+    prompt_tokens INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '输入 Token 数',
+    completion_tokens INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '输出 Token 数',
+    total_tokens INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '总 Token 数',
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '开始时间（UTC）',
+    finished_at DATETIME NULL DEFAULT NULL COMMENT '结束时间（UTC）',
+    PRIMARY KEY (id),
+    KEY idx_attempts_request (request_id),
+    KEY idx_attempts_provider_time (provider, created_at),
+    CONSTRAINT fk_attempts_request FOREIGN KEY (request_id) REFERENCES usage_logs (id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='厂商模型调用明细表（每次实际调用或跳过厂商模型占一行）';
+
 CREATE TABLE IF NOT EXISTS provider_configs (
     user_id BIGINT UNSIGNED NOT NULL COMMENT '所属用户ID（每个用户独立配置自己的厂商）',
     provider VARCHAR(32) NOT NULL COMMENT '模型厂商标识（zhipu/deepseek/siliconflow/dashscope/groq/openrouter/gemini）',

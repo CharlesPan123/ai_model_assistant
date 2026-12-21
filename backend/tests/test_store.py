@@ -354,3 +354,83 @@ def test_log_request_and_stats_queries(mysql_conn) -> None:
     assert bob_stats["totals"]["failed"] == 1
     assert bob_stats["by_provider"] == []
     assert [k["name"] for k in bob_stats["by_key"]] == ["bob-key"]
+
+
+def test_attempt_details_are_stored_in_realtime_with_cache_hit(mysql_conn) -> None:
+    """每次厂商调用 / 跳过都单独写入明细，调用中实时可见并标记是否命中成功缓存。"""
+    user = auth.register_user(mysql_conn, "alice", "secret123")
+    key, _ = api_keys.create_key(mysql_conn, user["id"], "ai-work-flow")
+
+    request_id = usage.start_request(mysql_conn, user_id=user["id"], api_key_id=key["id"])
+    usage.log_attempt_event(
+        mysql_conn,
+        request_id=request_id,
+        provider="zhipu",
+        provider_name="智谱 BigModel",
+        model="glm-4-flash",
+        status="skipped",
+        error_kind="cooldown",
+        error="模型冷却中",
+    )
+    attempt_id = usage.start_attempt(
+        mysql_conn,
+        request_id=request_id,
+        provider="groq",
+        provider_name="Groq",
+        model="llama-free",
+        cache_hit=True,
+    )
+
+    # 模型尚未返回时，最近调用记录就能看到进行中的请求与「调用中」的厂商明细
+    stats = usage.get_stats(mysql_conn, user_id=user["id"])
+    assert stats["recent"][0]["status"] == "pending"
+    attempts = stats["recent"][0]["attempts"]
+    assert [a["status"] for a in attempts] == ["skipped", "calling"]
+    assert attempts[0]["error_kind"] == "cooldown"
+    assert attempts[1]["provider"] == "groq"
+    assert attempts[1]["cache_hit"] is True
+    assert attempts[1]["finished_at"] is None
+
+    usage.finish_attempt(
+        mysql_conn,
+        attempt_id,
+        status="success",
+        duration_ms=1234,
+        prompt_tokens=10,
+        completion_tokens=20,
+        total_tokens=30,
+    )
+    usage.finish_request(
+        mysql_conn,
+        request_id,
+        provider="groq",
+        provider_name="Groq",
+        model="llama-free",
+        status="success",
+        duration_ms=1234,
+        failover_count=0,
+        attempts=[
+            {
+                "provider": "groq",
+                "provider_name": "Groq",
+                "model": "llama-free",
+                "status": "success",
+                "duration_ms": 1234,
+                "cache_hit": True,
+            }
+        ],
+        prompt_tokens=10,
+        completion_tokens=20,
+        total_tokens=30,
+    )
+
+    stats = usage.get_stats(mysql_conn, user_id=user["id"])
+    assert stats["recent"][0]["status"] == "success"
+    attempts = stats["recent"][0]["attempts"]
+    assert [a["status"] for a in attempts] == ["skipped", "success"]
+    assert attempts[1]["provider"] == "groq"
+    assert attempts[1]["model"] == "llama-free"
+    assert attempts[1]["duration_ms"] == 1234
+    assert attempts[1]["total_tokens"] == 30
+    assert attempts[1]["cache_hit"] is True
+    assert attempts[1]["finished_at"] is not None

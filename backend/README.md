@@ -207,6 +207,7 @@ docker compose -f docker-compose.yml -f docker-compose.with-mysql.yml up -d --bu
 | `GET` | `/api/keys` | 登录 | 仅返回当前用户自己的 API Key 列表 |
 | `POST` | `/api/keys` | 登录 | `{"name"}` 为当前用户创建 API Key，响应中 `key` 为完整明文（仅此一次） |
 | `DELETE` | `/api/keys/<id>` | 登录 | 删除（软吊销）自己的 API Key；不能删除他人 Key（管理员同样不可） |
+| `POST` | `/api/usage/report` | 项目 API Key | 外部工作流上报一次模型调用（Bearer `sk-aima-...`），立即写入统计 |
 | `GET` | `/api/stats` | 登录 | 仅返回当前用户自己的用量统计；支持 `&key_id=<id>`（`scope` 参数不再生效，始终按用户隔离） |
 | `GET` | `/api/providers` | 登录 | 当前用户已加载的模型渠道及状态，附 `known_providers`（全部内置厂商的官网地址、是否已配置等） |
 | `GET` | `/api/provider-configs` | 登录 | 查看当前用户自己的厂商配置（厂商 API Key 仅返回脱敏信息） |
@@ -237,6 +238,31 @@ curl -X POST http://127.0.0.1:8000/v1/chat/completions \
 - 上下文由客户端在每次请求的 `messages` 中携带（标准 OpenAI 用法），切换厂商时后端原样传递完整历史
 - 全部模型不可用时返回 `503`：`{"error":{"code":"all_models_exhausted",...},"attempts":[...]}`
 - `GET /v1/models`（同样需要 Bearer Key）返回当前已加载的模型列表
+
+### 外部工作流调用记录上报（无法经过本服务时使用）
+
+如果钉钉机器人 / 工作流直接调用厂商接口，请求不会经过本服务，也就无法自动记录。可以让工作流在每次模型调用完成后，用项目 API Key 上报一次：
+
+```bash
+curl -X POST http://127.0.0.1:8000/api/usage/report \
+  -H "Authorization: Bearer sk-aima-你的密钥" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "provider": "zhipu",
+    "provider_name": "智谱 BigModel",
+    "model": "glm-4.5",
+    "status": "success",
+    "duration_ms": 1200,
+    "prompt_tokens": 10,
+    "completion_tokens": 20,
+    "total_tokens": 30,
+    "attempts": [
+      {"provider":"zhipu","provider_name":"智谱 BigModel","model":"glm-4.5","status":"success","duration_ms":1200}
+    ]
+  }'
+```
+
+`status` 为 `success` / `failed`；`provider`、`model` 必填；`duration_ms`、Token 数、`attempts`、`failover_count`、`error` 可选。写入成功后返回 `201 {"ok": true}`，统计页会自动刷新显示。
 
 ## 测试
 
