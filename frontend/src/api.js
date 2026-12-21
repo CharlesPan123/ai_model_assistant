@@ -5,6 +5,7 @@ async function request(path, { method = 'GET', body, headers = {} } = {}) {
   const options = {
     method,
     credentials: 'same-origin',
+    cache: 'no-store',
     headers: { ...headers },
   }
   if (body !== undefined) {

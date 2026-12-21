@@ -119,7 +119,7 @@ def _persist_usage_log(
     db_config: DatabaseConfig,
     **fields: object,
 ) -> bool:
-    """写入调用日志；模型调用耗时较长时原连接可能已失效，失败后用新连接重试一次。
+    """写入调用日志；模型调用耗时较长时原连接可能已失效，失败后用新连接重试。
 
     日志写入失败时只打印异常并返回 False，不阻断已经成功的模型回复。
     """
@@ -132,20 +132,21 @@ def _persist_usage_log(
         except Exception:
             pass
         traceback.print_exc()
-    retry_conn = None
-    try:
-        retry_conn = db.connect(db_config)
-        usage.log_request(retry_conn, **fields)  # type: ignore[arg-type]
-        return True
-    except Exception:
-        traceback.print_exc()
-        return False
-    finally:
-        if retry_conn is not None:
-            try:
-                retry_conn.close()
-            except Exception:
-                pass
+    for _ in range(2):
+        retry_conn = None
+        try:
+            retry_conn = db.connect(db_config)
+            usage.log_request(retry_conn, **fields)  # type: ignore[arg-type]
+            return True
+        except Exception:
+            traceback.print_exc()
+        finally:
+            if retry_conn is not None:
+                try:
+                    retry_conn.close()
+                except Exception:
+                    pass
+    return False
 
 
 def _touch_last_used_safely(

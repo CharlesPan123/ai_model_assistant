@@ -1,5 +1,5 @@
 <script setup>
-import { onMounted, ref } from 'vue'
+import { onMounted, onUnmounted, ref } from 'vue'
 import { api } from '../api.js'
 import {
   formatDateTime,
@@ -12,18 +12,51 @@ const loading = ref(true)
 const error = ref('')
 const stats = ref(null)
 const showAttemptDetails = ref(false)
+const refreshing = ref(false)
+let refreshTimer = null
+let disposed = false
 
-async function load() {
-  loading.value = true
-  error.value = ''
+async function load({ silent = false } = {}) {
+  if (refreshing.value) return
+  refreshing.value = true
+  if (!silent) {
+    loading.value = true
+    error.value = ''
+  }
   try {
     stats.value = await api.getStats()
+    error.value = ''
   } catch (err) {
-    error.value = err.message || '加载失败'
+    if (!silent) error.value = err.message || '加载失败'
   } finally {
+    refreshing.value = false
     loading.value = false
   }
 }
+
+function refreshIfVisible() {
+  if (disposed || document.hidden) return
+  load({ silent: true })
+}
+
+function onVisibilityChange() {
+  if (!document.hidden) load({ silent: true })
+}
+
+onMounted(() => {
+  load()
+  window.addEventListener('focus', refreshIfVisible)
+  document.addEventListener('visibilitychange', onVisibilityChange)
+  // 统计页保持打开时也会自动刷新，提问后无需手动刷新即可看到最新调用记录
+  refreshTimer = window.setInterval(refreshIfVisible, 8000)
+})
+
+onUnmounted(() => {
+  disposed = true
+  window.removeEventListener('focus', refreshIfVisible)
+  document.removeEventListener('visibilitychange', onVisibilityChange)
+  if (refreshTimer) window.clearInterval(refreshTimer)
+})
 
 function providerLabel(item) {
   if (!item.provider && !item.model) return '—'
@@ -46,8 +79,8 @@ onMounted(load)
         <p class="muted">统计当前账户每个 API Key 使用了哪个厂家的模型、调用耗时与自动切换情况（仅自己可见）。</p>
       </div>
       <div class="panel-actions">
-        <button class="ghost-btn" type="button" :disabled="loading" @click="load">
-          {{ loading ? '刷新中…' : '刷新' }}
+        <button class="ghost-btn" type="button" :disabled="loading || refreshing" @click="load()">
+          {{ loading || refreshing ? '刷新中…' : '刷新' }}
         </button>
       </div>
     </div>
