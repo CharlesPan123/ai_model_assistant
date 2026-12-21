@@ -119,7 +119,6 @@ CREATE TABLE IF NOT EXISTS claim_tasks (
 CREATE TABLE IF NOT EXISTS router_state (
     user_id BIGINT UNSIGNED NOT NULL COMMENT '所属用户ID（每个用户独立记录成功缓存）',
     preferred_key VARCHAR(128) NOT NULL DEFAULT '' COMMENT '最近一次成功返回的候选 key（厂商:模型），下次请求优先复用',
-    cooldowns_json TEXT NULL COMMENT '候选冷却状态 JSON：{key:{cooldown_until,last_error_kind}}，跨进程/重启保留失败熔断',
     updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '最后更新时间（UTC）',
     PRIMARY KEY (user_id),
     CONSTRAINT fk_router_state_user FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE

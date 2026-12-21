@@ -72,7 +72,7 @@ def server_env(mysql_config, mysql_conn):
             )
 
     def make_router(candidates: list[ModelCandidate]) -> ModelRouter:
-        return ModelRouter(candidates, provider_factory=FakeProvider, exhausted_cooldown=1800)
+        return ModelRouter(candidates, provider_factory=FakeProvider)
 
     app = AppContext(db_config=mysql_config, router_factory=make_router, static_dir=None)
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(app))
@@ -188,7 +188,7 @@ def test_keys_chat_failover_context_and_stats(server_env) -> None:
     assert received[1][0] == "groq:llama-free"
     assert received[0][1] == received[1][1] == messages
 
-    # 第二次调用：带上第一轮回复作为上下文，zhipu 冷却中，直接走 groq
+    # 第二次调用：带上第一轮回复作为上下文，groq 已在成功缓存中，直接命中
     messages2 = [
         {"role": "user", "content": "你好"},
         {"role": "assistant", "content": "echo[llama-free]: 你好"},
@@ -200,7 +200,7 @@ def test_keys_chat_failover_context_and_stats(server_env) -> None:
     assert status == 200
     assert payload["provider"] == "groq"
     assert received[2][1] == messages2
-    assert len(received) == 3  # 第二次没有再调用处于冷却中的 zhipu
+    assert len(received) == 3  # 第二次直接命中缓存的 groq，没有再调用 zhipu
 
     # /v1/models
     status, _, payload = admin.request("GET", "/v1/models", headers=auth_headers)
@@ -230,9 +230,9 @@ def test_keys_chat_failover_context_and_stats(server_env) -> None:
     # 渠道状态
     status, _, payload = admin.request("GET", "/api/providers")
     assert status == 200
-    assert payload["total"] == 2 and payload["available"] == 1
+    assert payload["total"] == 2 and payload["available"] == 2
     statuses = {m["provider"]: m["status"] for m in payload["models"]}
-    assert statuses == {"zhipu": "cooldown", "groq": "available"}
+    assert statuses == {"zhipu": "available", "groq": "available"}
     assert payload["known_providers"]
     provider_cards = {p["id"]: p for p in payload["known_providers"]}
     assert provider_cards["zhipu"]["website"].startswith("https://")
@@ -247,13 +247,13 @@ def test_keys_chat_failover_context_and_stats(server_env) -> None:
     assert stats["totals"]["requests"] == 4
     assert stats["totals"]["success"] == 2
     assert stats["totals"]["failed"] == 2
-    # 首次调用 1 次真实失败切换；第二次是 zhipu 冷却跳过，不计切换
+    # 首次调用 1 次真实失败切换；第二次直接命中缓存的 groq，不计切换
     assert stats["totals"]["failover_count"] == 1
     assert stats["totals"]["total_tokens"] == 24
     assert [p["model"] for p in stats["by_provider"]] == ["llama-free"]
     assert stats["by_provider"][0]["provider_name"] == "Groq"
     assert stats["by_key"][0]["name"] == "客服机器人"
-    assert stats["by_key"][0]["requests"] == 3
+    assert stats["by_key"][0]["requests"] == 4
     assert stats["by_key"][0]["last_used_at"] is not None
     assert stats["recent"][0]["status"] == "failed"
     assert stats["recent"][0]["key_name"] == "客服机器人"

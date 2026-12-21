@@ -174,14 +174,8 @@ def _ensure_user(conn) -> int:
     return int(user_id)
 
 
-# ---------- 组合状态读写（冷却持久化） ----------
-
-
-def test_load_state_reads_preferred_and_cooldowns() -> None:
-    """一次查询同时读出成功缓存与冷却状态（无需 MySQL）。"""
-    import json
-
-    cooldowns = {"zhipu:glm-4.5": {"cooldown_until": 123.0, "last_error_kind": "quota"}}
+def test_clear_preferred_deletes_row() -> None:
+    """厂商停用导致缓存失效时删除整行（无需 MySQL）。"""
 
     class FakeCursor:
         def __enter__(self):
@@ -191,61 +185,8 @@ def test_load_state_reads_preferred_and_cooldowns() -> None:
             return False
 
         def execute(self, sql, params):
-            assert "preferred_key, cooldowns_json" in sql
-
-        def fetchone(self):
-            return {"preferred_key": "zhipu:glm-5.3-flash", "cooldowns_json": json.dumps(cooldowns)}
-
-    class FakeConn:
-        def cursor(self):
-            return FakeCursor()
-
-    preferred, loaded = router_state.load_state(FakeConn(), 3)  # type: ignore[arg-type]
-    assert preferred == "zhipu:glm-5.3-flash"
-    assert loaded == cooldowns
-
-
-def test_load_state_ignores_broken_json() -> None:
-    """冷却 JSON 损坏时忽略，成功缓存照常返回。"""
-
-    class FakeCursor:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            return False
-
-        def execute(self, sql, params):
-            pass
-
-        def fetchone(self):
-            return {"preferred_key": "zhipu:glm-5.3-flash", "cooldowns_json": "not json"}
-
-    class FakeConn:
-        def cursor(self):
-            return FakeCursor()
-
-    preferred, loaded = router_state.load_state(FakeConn(), 3)  # type: ignore[arg-type]
-    assert preferred == "zhipu:glm-5.3-flash"
-    assert loaded == {}
-
-
-def test_save_state_upserts_both_fields() -> None:
-    """一次 UPSERT 写入成功缓存与冷却 JSON（无需 MySQL）。"""
-
-    class FakeCursor:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            return False
-
-        def execute(self, sql, params):
-            assert "INSERT INTO router_state (user_id, preferred_key, cooldowns_json)" in sql
-            assert "ON DUPLICATE KEY UPDATE" in sql
-            assert params[0] == 4
-            assert params[1] == "zhipu:glm-5.3-flash"
-            assert '"zhipu:glm-4.5"' in params[2]
+            assert sql.strip().startswith("DELETE FROM router_state")
+            assert params == (5,)
 
     class FakeConn:
         def __init__(self):
@@ -261,6 +202,27 @@ def test_save_state_upserts_both_fields() -> None:
             pass
 
     conn = FakeConn()
-    cooldowns = {"zhipu:glm-4.5": {"cooldown_until": 999.0, "last_error_kind": "quota"}}
-    assert router_state.save_state(conn, None, 4, "zhipu:glm-5.3-flash", cooldowns) is True  # type: ignore[arg-type]
+    assert router_state.clear_preferred(conn, None, 5) is True  # type: ignore[arg-type]
     assert conn.committed is True
+
+
+def test_clear_preferred_roundtrip(mysql_conn, mysql_config) -> None:
+    """写入缓存后删除，另一连接读不到，确认失败清缓存会跨进程生效。"""
+    import pymysql
+
+    user_id = _ensure_user(mysql_conn)
+    assert router_state.save_preferred(mysql_conn, mysql_config, user_id, "zhipu:glm-5.3-flash")
+    assert router_state.load_preferred(mysql_conn, user_id) == "zhipu:glm-5.3-flash"
+
+    assert router_state.clear_preferred(mysql_conn, mysql_config, user_id) is True
+    assert router_state.load_preferred(mysql_conn, user_id) is None
+
+    other = pymysql.connect(
+        host=mysql_config.host, port=mysql_config.port, user=mysql_config.user,
+        password=mysql_config.password, database=mysql_config.database, charset="utf8mb4",
+        cursorclass=pymysql.cursors.DictCursor,
+    )
+    try:
+        assert router_state.load_preferred(other, user_id) is None
+    finally:
+        other.close()

@@ -105,9 +105,8 @@ class AppContext:
         """
         candidates = provider_configs.load_candidates(conn, user_id)
         signature = router_signature(candidates)
-        # 每次请求都从持久化状态读取成功候选与冷却，使跨进程/重启生效；
-        # 读取失败降级为 (None, {})，由本进程内存状态兜底。
-        stored, stored_cooldowns = router_state.load_state(conn, user_id)
+        # 每次请求都从持久化缓存读取成功候选，使跨进程/重启生效；读取失败降级为 None，由内存兜底。
+        stored = router_state.load_preferred(conn, user_id)
         with self._router_lock:
             router = self._routers.get(user_id)
             memory = router.preferred_key if router is not None else None
@@ -116,8 +115,6 @@ class AppContext:
                 self._routers[user_id] = router
             # 同步仍有效的成功缓存：持久化值优先，失效时回退内存值；配置变更导致失效则清空
             router.set_preferred_key(_preferred_for(candidates, stored, memory))
-            # 应用持久化的冷却状态；本进程已有的更长冷却不被覆盖
-            router.apply_cooldowns(stored_cooldowns)
             return router
 
     def reload_router(self, conn: pymysql.connections.Connection, user_id: int) -> ModelRouter:
@@ -126,11 +123,14 @@ class AppContext:
             old_router = self._routers.get(user_id)
             memory = old_router.preferred_key if old_router is not None else None
             candidates = provider_configs.load_candidates(conn, user_id)
-            stored, stored_cooldowns = router_state.load_state(conn, user_id)
+            stored = router_state.load_preferred(conn, user_id)
             router = self.router_factory(candidates)
             # 停用/删除缓存厂商时 _preferred_for 会剔除失效 key，set_preferred_key 再兜底清空
-            router.set_preferred_key(_preferred_for(candidates, stored, memory))
-            router.apply_cooldowns(stored_cooldowns)
+            effective = _preferred_for(candidates, stored, memory)
+            router.set_preferred_key(effective)
+            # 厂商停用/模型删除导致缓存失效：同步删除持久化缓存，避免下次请求又读回旧值
+            if effective is None and stored is not None:
+                router_state.clear_preferred(conn, self.db_config, user_id)
             self._routers[user_id] = router
             return router
 
@@ -449,18 +449,20 @@ def _touch_last_used_safely(
                 pass
 
 
-def _save_router_state_safely(
+def _sync_preferred_safely(
     conn: pymysql.connections.Connection,
     db_config: DatabaseConfig,
     user_id: int,
     preferred_key: str | None,
-    cooldowns: dict[str, dict],
 ) -> None:
-    """持久化成功缓存与冷却状态；内部已做连接重试，这里只负责失败留痕，不影响主链路。"""
-    saved = router_state.save_state(conn, db_config, user_id, preferred_key, cooldowns)
+    """把内存成功缓存同步到持久化：有值写入，无值删除；失败只留痕，不影响主链路。"""
+    if preferred_key:
+        saved = router_state.save_preferred(conn, db_config, user_id, preferred_key)
+    else:
+        saved = router_state.clear_preferred(conn, db_config, user_id)
     if not saved:
         print(
-            f"[router_state] 持久化路由状态失败 user={user_id} preferred={preferred_key}",
+            f"[router_state] 同步成功缓存失败 user={user_id} preferred={preferred_key}",
             flush=True,
         )
 
@@ -1020,14 +1022,7 @@ def make_handler(app: AppContext) -> type[BaseHTTPRequestHandler]:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                 return
 
-            current_config = provider_configs.get_config(conn, definition.id, user["id"])
-            if current_config.get("has_key") and not current_config.get("enabled", True):
-                self._send_json(
-                    HTTPStatus.BAD_REQUEST,
-                    {"error": "该厂商已停用，停用期间不可用于拉取模型，请先启用后再试"},
-                )
-                return
-
+            # 停用只影响路由候选，不影响拉取模型列表；已保存密钥仍可复用
             base_url = str(data.get("base_url") or "").strip() or definition.default_base_url
             api_key = str(data.get("api_key") or "").strip()
             if not api_key:
@@ -1292,14 +1287,13 @@ def make_handler(app: AppContext) -> type[BaseHTTPRequestHandler]:
                 )
                 return
             finally:
-                # 无论成功失败都持久化状态：成功缓存置顶 + 新产生的冷却跨进程/重启生效。
+                # 把内存中的成功缓存同步到持久化：成功则写入，失败已清缓存则删除。
                 # router_state 内部已做连接重试与失败降级，这里不影响主链路。
-                _save_router_state_safely(
+                _sync_preferred_safely(
                     conn,
                     self.context.db_config,
                     record["user_id"],
                     router.preferred_key,
-                    router.export_cooldowns(),
                 )
 
             _touch_last_used_safely(conn, self.context.db_config, record["id"])

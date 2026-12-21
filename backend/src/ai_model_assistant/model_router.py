@@ -87,9 +87,6 @@ class ModelRouter:
         provider_factory: Callable[[ModelCandidate], Provider] | None = None,
         clock: Callable[[], float] = time.time,
         monotonic: Callable[[], float] = time.perf_counter,
-        exhausted_cooldown: float = 1800.0,
-        rate_limit_cooldown: float = 60.0,
-        error_cooldown: float = 15.0,
         request_timeout: float = 60.0,
     ) -> None:
         # 严格遵守计费类型顺序：免费 → 积分 → 付费；同类型内保持传入顺序（由 registry 按优先级排序）
@@ -100,9 +97,6 @@ class ModelRouter:
         self._factory = provider_factory or self._default_factory
         self._clock = clock
         self._monotonic = monotonic
-        self.exhausted_cooldown = exhausted_cooldown
-        self.rate_limit_cooldown = rate_limit_cooldown
-        self.error_cooldown = error_cooldown
         self._lock = threading.Lock()
         self._state: dict[str, dict] = {}
         # 成功缓存：记录最近一次真正成功返回的厂商/模型，下次请求优先使用
@@ -153,56 +147,29 @@ class ModelRouter:
         with self._lock:
             return dict(self._state.get(key, {}))
 
-    def _mark_failure(self, key: str, kind: str, message: str, now: float, cooldown: float) -> None:
+    def _mark_failure(self, key: str, kind: str, message: str, now: float) -> None:
+        """仅记录失败信息用于统计展示；不再设置冷却，失败模型下次仍可被尝试。"""
         with self._lock:
             state = self._state.setdefault(key, {})
-            state["cooldown_until"] = now + cooldown
             state["last_error"] = message[:500]
             state["last_error_kind"] = kind
             state["last_attempt_at"] = now
             state["fail_count"] = int(state.get("fail_count", 0)) + 1
 
-    def _mark_provider_exhausted(
-        self, candidate: ModelCandidate, kind: str, message: str, now: float, cooldown: float
-    ) -> None:
-        """厂商级额度/鉴权故障：把同一 API Key 下的全部模型一起冷却。
-
-        quota/auth 是厂商账户或密钥层面的问题，该厂商的其他模型几乎必然同样不可用；
-        逐个试错只是浪费延迟。被熔断的候选仍会在后续迭代记一条 skipped，统计可见。
-        """
+    def _clear_preferred(self) -> None:
+        """从成功缓存中移除当前命中的模型。"""
         with self._lock:
-            for peer in self._candidates:
-                if peer.provider != candidate.provider:
-                    continue
-                if peer.key == candidate.key:
-                    continue  # 当前候选已由 _mark_failure 处理
-                state = self._state.setdefault(peer.key, {})
-                state["cooldown_until"] = now + cooldown
-                state["last_error"] = f"[厂商级熔断] {message}"[:500]
-                state["last_error_kind"] = kind
-                state["last_attempt_at"] = now
-                state["fail_count"] = int(state.get("fail_count", 0)) + 1
+            self._preferred_key = None
 
     def _mark_success(self, key: str, now: float) -> None:
         with self._lock:
             state = self._state.setdefault(key, {})
-            state["cooldown_until"] = 0.0
             state["last_error"] = ""
             state["last_error_kind"] = ""
             state["last_used_at"] = now
             state["last_success_at"] = now
             state["last_attempt_at"] = now
             state["fail_count"] = 0
-
-    def _cooldown_for(self, error: ProviderError) -> float:
-        kind = error.kind or "unknown"
-        if kind == "rate_limit":
-            if error.retry_after is not None and error.retry_after > 0:
-                return float(error.retry_after)
-            return self.rate_limit_cooldown
-        if kind in {"quota", "auth"}:
-            return self.exhausted_cooldown
-        return self.error_cooldown
 
     @staticmethod
     def _attempt(
@@ -250,9 +217,11 @@ class ModelRouter:
 
         for candidate in self._ordered_candidates():
             cache_hit = preferred is not None and candidate.key == preferred
-            state = self._get_state(candidate.key)
 
             if candidate.free_until is not None and now >= candidate.free_until:
+                # 免费期已过的候选本身不可用；若它是缓存项则清缓存，避免一直命中已过期模型
+                if cache_hit:
+                    self._clear_preferred()
                 attempt = self._attempt(
                     candidate, "skipped", "free_expired", FREE_EXPIRED_MESSAGE, 0, cache_hit
                 )
@@ -260,15 +229,8 @@ class ModelRouter:
                 self._fire_hook(on_attempt_skip, candidate, cache_hit, attempt)
                 continue
 
-            cooldown_until = float(state.get("cooldown_until") or 0.0)
-            if cooldown_until > now:
-                message = state.get("last_error") or "模型冷却中"
-                kind = state.get("last_error_kind") or "cooldown"
-                attempt = self._attempt(candidate, "skipped", kind, message, 0, cache_hit)
-                attempts.append(attempt)
-                self._fire_hook(on_attempt_skip, candidate, cache_hit, attempt)
-                continue
-
+            # 缓存命中：只调用缓存里的这一个模型，不再逐个试其他候选。
+            # 它若失败则清除缓存后继续兜底尝试其余候选（见下方失败分支）。
             handle = self._fire_hook(on_attempt_start, candidate, cache_hit)
             started = self._monotonic()
             try:
@@ -277,14 +239,10 @@ class ModelRouter:
             except ProviderError as exc:
                 duration_ms = max(0, int(round((self._monotonic() - started) * 1000)))
                 kind = exc.kind or "unknown"
-                cooldown = self._cooldown_for(exc)
-                failure_at = self._clock()
-                self._mark_failure(candidate.key, kind, str(exc), failure_at, cooldown)
-                # quota/auth 属于厂商账户级故障，同厂商其他模型一并熔断，避免逐个试错拖慢响应
-                if kind in {"quota", "auth"}:
-                    self._mark_provider_exhausted(
-                        candidate, kind, str(exc), failure_at, cooldown
-                    )
+                self._mark_failure(candidate.key, kind, str(exc), self._clock())
+                # 缓存的模型失败：立即从缓存移除，后续请求不再固定命中它
+                if cache_hit:
+                    self._clear_preferred()
                 attempt = self._attempt(
                     candidate, "error", kind, str(exc), duration_ms, cache_hit
                 )
@@ -293,7 +251,9 @@ class ModelRouter:
                 continue
             except Exception as exc:  # 防御性处理：单个渠道的意外异常不影响切换
                 duration_ms = max(0, int(round((self._monotonic() - started) * 1000)))
-                self._mark_failure(candidate.key, "unexpected", str(exc), self._clock(), self.error_cooldown)
+                self._mark_failure(candidate.key, "unexpected", str(exc), self._clock())
+                if cache_hit:
+                    self._clear_preferred()
                 attempt = self._attempt(
                     candidate, "error", "unexpected", str(exc), duration_ms, cache_hit
                 )
@@ -338,39 +298,6 @@ class ModelRouter:
             attempts,
         )
 
-    # ---------- 冷却状态持久化 ----------
-
-    def export_cooldowns(self) -> dict[str, dict]:
-        """导出仍有效的冷却状态，供持久化；只保留跳过判断所需的最小字段。"""
-        now = self._clock()
-        result: dict[str, dict] = {}
-        with self._lock:
-            for key, state in self._state.items():
-                cooldown_until = float(state.get("cooldown_until") or 0.0)
-                if cooldown_until <= now:
-                    continue
-                result[key] = {
-                    "cooldown_until": cooldown_until,
-                    "last_error_kind": str(state.get("last_error_kind") or "cooldown"),
-                }
-        return result
-
-    def apply_cooldowns(self, cooldowns: dict[str, dict]) -> None:
-        """应用持久化的冷却状态；当前已有更长冷却的候选不被覆盖。"""
-        now = self._clock()
-        with self._lock:
-            for key, value in cooldowns.items():
-                if not isinstance(value, dict):
-                    continue
-                until = float(value.get("cooldown_until") or 0.0)
-                if until <= now:  # 已过期的不导入
-                    continue
-                state = self._state.setdefault(str(key), {})
-                if until > float(state.get("cooldown_until") or 0.0):
-                    state["cooldown_until"] = until
-                    state["last_error_kind"] = str(value.get("last_error_kind") or "cooldown")
-                    state["last_error"] = "[持久化冷却] 上次请求中该模型失败，冷却期内跳过"
-
     # ---------- 查询 ----------
 
     def snapshot(self) -> dict:
@@ -379,11 +306,8 @@ class ModelRouter:
         with self._lock:
             for candidate in self._candidates:
                 state = dict(self._state.get(candidate.key, {}))
-                cooldown_until = float(state.get("cooldown_until") or 0.0)
                 if candidate.free_until is not None and now >= candidate.free_until:
                     status = "free_expired"
-                elif cooldown_until > now:
-                    status = "cooldown"
                 else:
                     status = "available"
                 items.append(
@@ -395,7 +319,6 @@ class ModelRouter:
                         "billing_type_label": billing_type_label(candidate.billing_type),
                         "status": status,
                         "free_until": candidate.free_until,
-                        "cooldown_until": cooldown_until if cooldown_until > now else None,
                         "last_error": state.get("last_error", ""),
                         "last_error_kind": state.get("last_error_kind", ""),
                         "last_used_at": state.get("last_used_at"),
@@ -427,8 +350,5 @@ def build_router(candidates: list[ModelCandidate], env: Mapping[str, str] | None
     source = env if env is not None else __import__("os").environ
     return ModelRouter(
         candidates,
-        exhausted_cooldown=_env_float(source, "AI_EXHAUSTED_COOLDOWN_SECONDS", 1800.0),
-        rate_limit_cooldown=_env_float(source, "AI_RATE_LIMIT_COOLDOWN_SECONDS", 60.0),
-        error_cooldown=_env_float(source, "AI_ERROR_COOLDOWN_SECONDS", 15.0),
         request_timeout=_env_float(source, "AI_CHAT_TIMEOUT_SECONDS", 60.0),
     )

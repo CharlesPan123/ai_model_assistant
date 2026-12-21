@@ -1,15 +1,12 @@
 """路由器状态的持久化（MySQL）。
 
-持久化两类轻量状态，让它们跨进程、跨服务重启复用：
-1. 最近一次成功的厂商:模型（preferred_key）——下次请求优先命中；
-2. 候选冷却状态（cooldowns_json）——失败/熔断的模型在冷却期内被跳过，避免反复试错拖慢响应。
+持久化最近一次成功的厂商:模型（preferred_key），让它跨进程、跨服务重启复用：
+下次请求优先命中该候选；候选失败或厂商停用时删除缓存，回退配置顺序。
 
-设计原则：读写失败一律降级（返回 None / False / 空字典），绝不阻断实际的模型调用。
+设计原则：读写失败一律降级（返回 None / False），绝不阻断实际的模型调用。
 """
 
 from __future__ import annotations
-
-import json
 
 import pymysql
 
@@ -89,61 +86,19 @@ def save_preferred(
     return False
 
 
-def load_state(
-    conn: pymysql.connections.Connection,
-    user_id: int,
-) -> tuple[str | None, dict[str, dict]]:
-    """一次查询读出 (成功缓存, 冷却状态)；读取失败降级为 (None, {})。
-
-    冷却状态只保留尚可解析的条目，损坏的 JSON 直接忽略，不影响主链路。
-    """
-    try:
-        with conn.cursor() as cursor:
-            cursor.execute(
-                "SELECT preferred_key, cooldowns_json FROM router_state WHERE user_id = %s",
-                (user_id,),
-            )
-            row = cursor.fetchone()
-        if not row:
-            return None, {}
-        preferred = str(row.get("preferred_key") or "").strip() or None
-        raw = row.get("cooldowns_json")
-        cooldowns: dict[str, dict] = {}
-        if raw:
-            try:
-                parsed = json.loads(raw) if isinstance(raw, str) else raw
-                if isinstance(parsed, dict):
-                    for key, value in parsed.items():
-                        if isinstance(value, dict) and str(key).strip():
-                            cooldowns[str(key)] = value
-            except (ValueError, TypeError):
-                pass
-        return preferred, cooldowns
-    except Exception:
-        return None, {}
-
-
-def save_state(
+def clear_preferred(
     conn: pymysql.connections.Connection,
     db_config: DatabaseConfig,
     user_id: int,
-    preferred_key: str | None,
-    cooldowns: dict[str, dict],
 ) -> bool:
-    """一次 UPSERT 写入成功缓存与冷却状态；失败换新连接重试，仍失败返回 False。"""
-    key = str(preferred_key or "").strip()
-    try:
-        payload = json.dumps(cooldowns, ensure_ascii=False, separators=(",", ":"))
-    except (ValueError, TypeError):
-        payload = "{}"
-    sql = (
-        "INSERT INTO router_state (user_id, preferred_key, cooldowns_json) VALUES (%s, %s, %s) "
-        "ON DUPLICATE KEY UPDATE preferred_key = VALUES(preferred_key), "
-        "cooldowns_json = VALUES(cooldowns_json), updated_at = CURRENT_TIMESTAMP"
-    )
+    """删除用户的成功缓存（厂商停用/模型删除导致缓存失效时调用）。
+
+    失败换新连接重试；删除失败只影响缓存命中率，不影响主链路。
+    """
+    sql = "DELETE FROM router_state WHERE user_id = %s"
     try:
         with conn.cursor() as cursor:
-            cursor.execute(sql, (user_id, key, payload))
+            cursor.execute(sql, (user_id,))
         conn.commit()
         return True
     except Exception:
@@ -156,7 +111,7 @@ def save_state(
         try:
             retry_conn = db.connect(db_config)
             with retry_conn.cursor() as cursor:
-                cursor.execute(sql, (user_id, key, payload))
+                cursor.execute(sql, (user_id,))
             retry_conn.commit()
             return True
         except Exception:

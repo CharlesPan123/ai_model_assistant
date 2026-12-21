@@ -84,9 +84,7 @@ def test_update_keeps_key_unless_cleared(mysql_conn) -> None:
     assert disabled["enabled"] is False
     assert disabled["has_key"] is True
     assert provider_configs.load_candidates(mysql_conn, admin["id"]) == []
-    # 停用期间已保存的密钥不允许被任何调用复用
-    assert provider_configs.get_api_key_for_fetch(mysql_conn, "groq", admin["id"]) == ""
-    provider_configs.upsert_config(mysql_conn, "groq", admin, {"enabled": True})
+    # 停用只影响路由候选，拉取模型列表仍可复用已保存密钥
     assert provider_configs.get_api_key_for_fetch(mysql_conn, "groq", admin["id"]) == "gsk-original-9999"
 
     # 传空字符串也不清除，只有 clear_api_key=true 才清除
@@ -405,7 +403,8 @@ def test_provider_config_endpoints_per_user_isolation_and_reload_router(config_s
     assert status == 200
 
 
-def test_fetch_models_rejected_for_disabled_provider(config_server) -> None:
+def test_fetch_models_allowed_for_disabled_provider(config_server) -> None:
+    """停用只影响路由候选，拉取模型列表仍可复用已保存密钥。"""
     base_url, app = config_server
     client = HttpClient(base_url)
     client.request("POST", "/api/auth/register", {"username": "alice", "password": "secret123"})
@@ -416,14 +415,17 @@ def test_fetch_models_rejected_for_disabled_provider(config_server) -> None:
     status, _ = client.request("PUT", "/api/provider-configs/zhipu", {"enabled": False})
     assert status == 200
 
-    called = {"count": 0}
+    called: list[tuple[str, str, str]] = []
 
-    def fake_fetcher(base_url, api_key, provider):
-        called["count"] += 1
-        return []
+    def fake_fetcher(url, api_key, provider):
+        called.append((url, api_key, provider))
+        return [{"id": "glm-4.5"}]
 
     app.models_fetcher = fake_fetcher
     status, payload = client.request("POST", "/api/provider-configs/zhipu/fetch-models", {})
-    assert status == 400
-    assert "已停用" in payload["error"]
-    assert called["count"] == 0
+    assert status == 200
+    assert payload["provider"] == "zhipu"
+    assert payload["models"] == [{"id": "glm-4.5"}]
+    assert len(called) == 1
+    assert called[0][1] == "k-1234"  # 复用停用厂商已保存的密钥
+    assert called[0][2] == "zhipu"

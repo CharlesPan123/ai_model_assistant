@@ -285,10 +285,10 @@ def delete_config(conn: pymysql.connections.Connection, provider_id: str, actor:
 def get_api_key_for_fetch(
     conn: pymysql.connections.Connection, provider_id: str, user_id: int
 ) -> str:
-    """返回当前用户已保存的某厂商明文 Key（解密），未配置、已停用或解密失败时返回空串。
+    """返回当前用户已保存的某厂商明文 Key（解密），未配置或解密失败时返回空串。
 
     仅用于「拉取模型列表」时复用已保存密钥，避免用户在表单里重新填写；返回值不会下发前端。
-    已停用的厂商在停用期间不允许使用已保存的密钥。
+    厂商是否停用不影响此处：停用只表示不参与路由，拉取模型列表仍可复用已保存密钥。
     """
     definition = get_provider_def(provider_id)
     if definition is None:
@@ -296,7 +296,7 @@ def get_api_key_for_fetch(
     with conn.cursor() as cursor:
         cursor.execute(
             "SELECT api_key_cipher FROM provider_configs "
-            "WHERE user_id = %s AND provider = %s AND enabled = 1",
+            "WHERE user_id = %s AND provider = %s",
             (user_id, definition.id),
         )
         row = cursor.fetchone()

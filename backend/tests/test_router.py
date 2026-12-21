@@ -99,7 +99,6 @@ def test_route_switches_on_quota_error_and_keeps_context() -> None:
         [c1, c2],
         provider_factory=lambda c: ScriptedProvider(c, scripts[c.key], recorder),
         clock=clock,
-        exhausted_cooldown=1800,
     )
 
     result = router.route(MESSAGES)
@@ -122,9 +121,10 @@ def test_route_switches_on_quota_error_and_keeps_context() -> None:
     assert len(recorder) == 3
 
     snapshot = router.snapshot()
-    assert snapshot["available"] == 1
+    # 无冷却：失败过的 zhipu 仍标记为 available，只是不再被缓存优先命中
+    assert snapshot["available"] == 2
     statuses = {m["provider"]: m["status"] for m in snapshot["models"]}
-    assert statuses == {"zhipu": "cooldown", "groq": "available"}
+    assert statuses == {"zhipu": "available", "groq": "available"}
 
 
 def test_route_skips_expired_free_model() -> None:
@@ -160,7 +160,8 @@ def test_route_skips_expired_free_model() -> None:
     assert exc_info.value.failover_count == 0
 
 
-def test_route_rate_limit_uses_retry_after_and_recovers_after_cooldown() -> None:
+def test_route_no_cooldown_failed_model_retried_next_time() -> None:
+    """无冷却：限流失败的模型下次仍会被真实尝试，不因冷却被跳过。"""
     clock = FakeClock()
     recorder: list = []
     c1 = make_candidate("zhipu", "m1")
@@ -173,22 +174,18 @@ def test_route_rate_limit_uses_retry_after_and_recovers_after_cooldown() -> None
         [c1, c2],
         provider_factory=lambda c: ScriptedProvider(c, scripts[c.key], recorder),
         clock=clock,
-        exhausted_cooldown=1800,
     )
 
+    # 第一次：c1 限流失败 → c2 成功并缓存
     assert router.route(MESSAGES).provider == "groq"
     state = router.snapshot()["models"][0]
-    assert state["status"] == "cooldown"
-    assert state["cooldown_until"] == pytest.approx(clock.now + 30.0)
+    assert state["status"] == "available"  # 无冷却
+    assert "cooldown_until" not in state
 
-    clock.advance(29)
+    # 缓存的 groq 直接命中
     assert router.route(MESSAGES).provider == "groq"
-    clock.advance(2)
-    # 历史成功的 groq 在缓存中，继续优先使用，避免重复尝试其它渠道
-    result = router.route(MESSAGES)
-    assert result.provider == "groq"
-    assert result.failover_count == 0
-    # 缓存清空后回到原有顺序：冷却结束的 zhipu 恢复优先
+
+    # 清空缓存后回到原顺序：c1 再次被真实尝试（此时脚本返回 ok）并成功
     router.set_preferred_key(None)
     result = router.route(MESSAGES)
     assert result.provider == "zhipu"
@@ -237,7 +234,8 @@ def test_route_all_failed_raises_and_logs_attempts() -> None:
     assert error.failover_count == 1
     assert [a["status"] for a in error.attempts] == ["error", "error"]
     assert [a["error_kind"] for a in error.attempts] == ["auth", "server"]
-    assert router.snapshot()["available"] == 0
+    # 无冷却：即使本次都失败，下次仍会重新尝试，所以状态仍为 available
+    assert router.snapshot()["available"] == 2
 
 
 def test_route_with_no_candidates() -> None:
@@ -357,7 +355,7 @@ def test_route_hooks_report_each_provider_attempt_and_cache_hit() -> None:
         ("finish", f"handle-{c2.key}", c2.key, "success", True),
     ]
 
-    # 清空缓存后回到原顺序：冷却中的 zhipu 通过 skip 钩子上报，不再实际调用
+    # 清空缓存后回到原顺序：无冷却，zhipu 被真实调用（脚本这次返回 ok）并成功
     events.clear()
     router.set_preferred_key(None)
     router.route(
@@ -367,48 +365,16 @@ def test_route_hooks_report_each_provider_attempt_and_cache_hit() -> None:
         on_attempt_skip=on_skip,
     )
     assert events == [
-        ("skip", c1.key, False, "quota"),
-        ("start", c2.key, False),
-        ("finish", f"handle-{c2.key}", c2.key, "success", False),
+        ("start", c1.key, False),
+        ("finish", f"handle-{c1.key}", c1.key, "success", False),
     ]
 
 
-# ---------- 三件套优化：厂商级熔断 / 冷却持久化 / 可调超时 ----------
+# ---------- 纯成功缓存规则：无冷却 / 命中即用 / 失败清缓存 ----------
 
 
-def test_quota_failure_circuit_breaks_same_provider_models() -> None:
-    """quota 失败后同厂商其他模型一并熔断（skipped），只有跨厂商候选才被真实调用。"""
-    clock = FakeClock()
-    c1 = make_candidate("zhipu", "glm-4.5")
-    c2 = make_candidate("zhipu", "glm-5.3")
-    c3 = make_candidate("deepseek", "deepseek-chat")
-    called: list[str] = []
-    factory_calls: list[ModelCandidate] = []
-
-    def factory(candidate: ModelCandidate) -> Provider:
-        factory_calls.append(candidate)
-        if candidate.key == c1.key:
-            return ScriptedProvider(candidate, [ProviderError("额度耗尽", kind="quota")], called)
-        return ScriptedProvider(candidate, ["ok"], called)
-
-    router = ModelRouter(
-        [c1, c2, c3],
-        provider_factory=factory,
-        clock=clock,
-        exhausted_cooldown=1800.0,
-    )
-    result = router.route(MESSAGES)
-
-    # 只有第一个 zhipu 被真实调用并失败；同厂商第二个被熔断跳过；deepseek 成功
-    assert [c[0] for c in called] == [c1.key, c3.key]
-    assert result.provider == "deepseek"
-    statuses = {a["model"]: a["status"] for a in result.attempts}
-    assert statuses[c2.model] == "skipped"
-    assert result.attempts[1]["error_kind"] == "quota"  # 熔断原因可追溯
-
-
-def test_auth_failure_also_circuit_breaks() -> None:
-    """auth 与 quota 同属账户级故障，一样熔断同厂商模型。"""
+def test_quota_failure_does_not_skip_other_models() -> None:
+    """无冷却：quota 失败后同厂商其他模型仍会被真实尝试，不熔断。"""
     clock = FakeClock()
     c1 = make_candidate("zhipu", "glm-4.5")
     c2 = make_candidate("zhipu", "glm-5.3")
@@ -417,77 +383,78 @@ def test_auth_failure_also_circuit_breaks() -> None:
 
     def factory(candidate: ModelCandidate) -> Provider:
         if candidate.key == c1.key:
-            return ScriptedProvider(candidate, [ProviderError("密钥无效", kind="auth")], called)
+            return ScriptedProvider(candidate, [ProviderError("额度耗尽", kind="quota")], called)
         return ScriptedProvider(candidate, ["ok"], called)
 
     router = ModelRouter([c1, c2, c3], provider_factory=factory, clock=clock)
     result = router.route(MESSAGES)
-    assert [c[0] for c in called] == [c1.key, c3.key]
-    assert [a["status"] for a in result.attempts] == ["error", "skipped", "success"]
 
-
-def test_server_error_does_not_circuit_break() -> None:
-    """普通 server 错误不是账户级故障，不应熔断同厂商其他模型。"""
-    clock = FakeClock()
-    c1 = make_candidate("zhipu", "glm-4.5")
-    c2 = make_candidate("zhipu", "glm-5.3")
-    called: list[str] = []
-
-    def factory(candidate: ModelCandidate) -> Provider:
-        if candidate.key == c1.key:
-            return ScriptedProvider(candidate, [ProviderError("500", kind="server")], called)
-        return ScriptedProvider(candidate, ["ok"], called)
-
-    router = ModelRouter([c1, c2], provider_factory=factory, clock=clock)
-    result = router.route(MESSAGES)
-    assert [c[0] for c in called] == [c1.key, c2.key]  # 两个都真实调用
+    # c1 quota 失败后，同厂商 c2 仍被真实调用（不熔断）并成功，c3 不再尝试
+    assert [c[0] for c in called] == [c1.key, c2.key]
     assert result.provider == "zhipu"
+    assert result.attempts[0]["status"] == "error"
+    assert result.attempts[1]["status"] == "success"
 
 
-def test_cooldowns_export_import_across_routers() -> None:
-    """冷却状态可导出并导入到新 router（模拟新进程），使其跳过冷却中的模型。"""
+def test_success_caches_and_only_calls_cached_model() -> None:
+    """缓存命中后只调用缓存里的模型，不再逐个试其他候选。"""
     clock = FakeClock()
     c1 = make_candidate("zhipu", "glm-4.5")
     c2 = make_candidate("deepseek", "deepseek-chat")
-    called: list[str] = []
+    called: list = []
 
     def factory(candidate: ModelCandidate) -> Provider:
         if candidate.key == c1.key:
-            return ScriptedProvider(candidate, [ProviderError("限流", kind="rate_limit")], called)
+            return ScriptedProvider(candidate, [ProviderError("额度耗尽", kind="quota")], called)
         return ScriptedProvider(candidate, ["ok"], called)
 
     router = ModelRouter([c1, c2], provider_factory=factory, clock=clock)
+    # 第一次：c1 失败，c2 成功并入缓存
     router.route(MESSAGES)
-    exported = router.export_cooldowns()
-    assert c1.key in exported
-    assert c2.key not in exported
+    assert router.preferred_key == c2.key
 
-    # 新进程：无内存状态，导入持久化冷却后应跳过 c1
+    # 第二次：只调用缓存的 c2，c1 不再被尝试
     called.clear()
-    router2 = ModelRouter(
-        [c1, c2],
-        provider_factory=lambda c: ScriptedProvider(c, ["ok"], called),
-        clock=clock,
-    )
-    router2.apply_cooldowns(exported)
-    result = router2.route(MESSAGES)
+    result = router.route(MESSAGES)
     assert [c[0] for c in called] == [c2.key]
-    assert result.attempts[0]["status"] == "skipped"
+    assert result.attempts[0]["cache_hit"] is True
+    assert len(result.attempts) == 1
 
 
-def test_expired_cooldown_not_imported() -> None:
-    """已过期的持久化冷却不导入，避免永久跳过。"""
+def test_cached_model_failure_clears_cache_and_falls_back() -> None:
+    """缓存模型失败：从缓存移除，且本次继续尝试其他模型兜底。"""
     clock = FakeClock()
     c1 = make_candidate("zhipu", "glm-4.5")
-    called: list[str] = []
-    router = ModelRouter(
-        [c1],
-        provider_factory=lambda c: ScriptedProvider(c, ["ok"], called),
-        clock=clock,
-    )
-    router.apply_cooldowns({c1.key: {"cooldown_until": clock.now - 10, "last_error_kind": "quota"}})
+    c2 = make_candidate("deepseek", "deepseek-chat")
+    called: list = []
+
+    def factory(candidate: ModelCandidate) -> Provider:
+        if candidate.key == c2.key:
+            return ScriptedProvider(candidate, [ProviderError("额度耗尽", kind="quota")], called)
+        return ScriptedProvider(candidate, ["ok"], called)
+
+    router = ModelRouter([c1, c2], provider_factory=factory, clock=clock)
+    router.set_preferred_key(c2.key)  # 模拟已缓存 c2
+
+    called.clear()
     result = router.route(MESSAGES)
-    assert [c[0] for c in called] == [c1.key]  # 未被跳过，正常调用
+    # c2 先被调用（缓存置顶）并失败，缓存清除；随后 c1 兜底成功
+    assert [c[0] for c in called] == [c2.key, c1.key]
+    assert router.preferred_key == c1.key
+    assert result.provider == "zhipu"
+    assert result.attempts[0]["status"] == "error"
+    assert result.attempts[0]["cache_hit"] is True
+
+
+def test_set_preferred_key_rejects_invalid_model() -> None:
+    """厂商停用/模型删除后，失效的缓存 key 不会进入缓存。"""
+    clock = FakeClock()
+    c1 = make_candidate("zhipu", "glm-4.5")
+    router = ModelRouter([c1], provider_factory=lambda c: ScriptedProvider(c, ["ok"], []), clock=clock)
+    router.set_preferred_key("deepseek:deepseek-chat")  # 不在候选中
+    assert router.preferred_key is None
+    router.set_preferred_key(c1.key)
+    assert router.preferred_key == c1.key
 
 
 def test_build_router_reads_timeout_env() -> None:
@@ -498,6 +465,5 @@ def test_build_router_reads_timeout_env() -> None:
     router = build_router(candidates, env={"AI_CHAT_TIMEOUT_SECONDS": "7.5"})
     assert router.request_timeout == 7.5
 
-    # 默认值 60
     router_default = build_router(candidates, env={})
     assert router_default.request_timeout == 60.0

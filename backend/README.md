@@ -158,14 +158,13 @@ python -m ai_model_assistant.server
 
 ### 自动切换规则
 
-1. 按候选顺序尝试模型；模型配置的 `free_until` 已过期（`free_expired`）直接跳过。
-2. 某个模型调用失败时，根据错误类型让该模型进入冷却（`cooldown`），继续尝试下一个候选：
-   - 额度耗尽 / 余额不足 / 免费额度用完 / 401/403 密钥失效：冷却 `AI_EXHAUSTED_COOLDOWN_SECONDS`（默认 1800 秒）
-   - 429 限流：优先使用响应头 `Retry-After`，否则冷却 `AI_RATE_LIMIT_COOLDOWN_SECONDS`（默认 60 秒）
-   - 其他错误（5xx、网络异常、400 等）：冷却 `AI_ERROR_COOLDOWN_SECONDS`（默认 15 秒）
-3. 每次切换都把**同一份完整 messages 上下文**发给下一个模型，因此新厂商可以接着上文继续对话。
-4. 冷却结束后该模型会自动恢复尝试；当所有已配置模型都在冷却中或免费期已过时，接口返回 `503` 和 `all_models_exhausted`，并记录失败日志。
-5. 路由状态保存在进程内存中，重启服务后重置；修改厂商配置后路由器会立即重建并重新加载当前配置。
+1. 模型配置的 `free_until` 已过期（`free_expired`）的候选直接跳过。
+2. 没有成功缓存时，按配置顺序逐个尝试候选；某个模型调用失败就继续尝试下一个。
+3. 一旦某个模型成功，它会被记入成功缓存：**后续请求只调用这个缓存的模型**，不再逐个尝试其他候选，也不需要等待冷却。
+4. 缓存的模型失败时立即从缓存移除，并在本次请求内继续按配置顺序兜底尝试其余候选；厂商被停用、模型被删除或免费期过期时缓存同样会被删除。
+5. 每次切换都把**同一份完整 messages 上下文**发给下一个模型，因此新厂商可以接着上文继续对话。
+6. 当所有已配置模型都失败或免费期已过时，接口返回 `503` 和 `all_models_exhausted`，并记录失败日志。
+7. 成功缓存持久化到 MySQL 的 `router_state` 表，跨进程、跨服务重启生效；修改厂商配置后路由器会立即重建，缓存中的厂商/模型若已失效会被自动清除。
 
 ## Docker
 
@@ -281,6 +280,3 @@ pytest
 | `AI_COOKIE_SECURE` | `0` | 设为 `1` 时 Cookie 附加 `Secure`（HTTPS 部署） |
 | `AI_STATIC_DIR` | `frontend/dist` | 后端托管的前端构建产物目录 |
 | `AI_SECRET_KEY_FILE` | `backend/data/secret.key` | 厂商 API Key 加密密钥文件路径 |
-| `AI_EXHAUSTED_COOLDOWN_SECONDS` | `1800` | 额度耗尽 / 密钥失效等错误后的冷却秒数 |
-| `AI_RATE_LIMIT_COOLDOWN_SECONDS` | `60` | 限流（无 `Retry-After` 时）冷却秒数 |
-| `AI_ERROR_COOLDOWN_SECONDS` | `15` | 其他错误的冷却秒数 |
