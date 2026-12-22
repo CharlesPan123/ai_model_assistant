@@ -1255,6 +1255,10 @@ class ModelRouter:
             "available": sum(1 for item in items if item["status"] == "available"),
         }
 
+    def has_image_candidates(self) -> bool:
+        """当前账户是否配置了任何 ``image:`` 生图候选。"""
+        return bool(self._image_candidates)
+
     def list_models(self) -> list[dict]:
         return [
             {

@@ -180,6 +180,7 @@ for chunk in stream:
 - 仅当请求体 `"stream": true`（严格布尔）时返回 `Content-Type: text/event-stream`；`stream_options.include_usage` 也须严格为 `true` 才会在末尾转发 usage 尾块。
 - 首个有意义内容（非空文本 / 推理内容 / 工具调用 / 非空 finish_reason 等）发出前，失败会自动无感切换上游；提交后失败不再切换，改为发送 SSE 错误事件与 `data: [DONE]`。纯 role 占位块、空 delta 不会提前锁定候选。
 - 客户端断开不会冷却厂商，也不会清除成功缓存。图片生成请求即使带 `stream: true` 仍按非流式 JSON 返回。
+- 未配置任何 `image:` 生图模型时，生图意图会自动回退普通聊天，不会返回 503；需要真正生图时，请在厂商模型列表中配置 `image:模型名`。
 - 反向代理必须关闭缓冲（仓库的 `deploy/nginx*.conf` 已配置 `proxy_buffering off; proxy_cache off;`），否则事件会被攒到流结束才输出。
 
 6. 回到后台「使用统计」查看当前账户每个 API Key 使用了哪个厂商和模型、累计耗时、切换次数与 Token 用量；逐次尝试明细会显示跳过原因、流式/首 token 耗时、是否已提交与冷却截止时间（仅本人可见）。

@@ -331,6 +331,33 @@ def test_keys_chat_failover_context_and_stats(server_env) -> None:
     assert status == 401 and payload["error"]["code"] == "invalid_api_key"
 
 
+def test_image_intent_without_image_models_falls_back_to_chat(server_env) -> None:
+    """未配置 image: 模型时，生图意图不应把普通聊天请求打成 503。"""
+    base_url, _, received = server_env
+    admin = HttpClient(base_url)
+    admin.request("POST", "/api/auth/register", {"username": "alice", "password": "secret123"})
+    configure_provider(admin, "groq", {"api_key": "k1", "models": "llama-free"})
+
+    status, _, key_payload = admin.request("POST", "/api/keys", {"name": "image-fallback"})
+    assert status == 201
+    headers = {"Authorization": f"Bearer {key_payload['key']}"}
+
+    status, _, payload = admin.request(
+        "POST",
+        "/v1/chat/completions",
+        {"messages": [{"role": "user", "content": "生成一张猫的图片"}]},
+        headers,
+    )
+    assert status == 200
+    assert payload["provider"] == "groq"
+    assert payload["choices"][0]["message"]["content"] == "echo[llama-free]: 生成一张猫的图片"
+    assert [key for key, _ in received] == ["groq:llama-free"]
+
+    status, _, providers = admin.request("GET", "/api/providers")
+    assert status == 200
+    assert providers["image_available"] is False
+
+
 def test_admin_user_management_and_disable_login(server_env) -> None:
     base_url, _, _ = server_env
     admin = HttpClient(base_url)

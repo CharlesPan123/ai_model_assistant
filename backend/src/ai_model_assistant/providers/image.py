@@ -11,8 +11,36 @@ from .base import ChatResult, Provider, ProviderError
 from .openai_compat import classify_http_error
 
 # Keep this conservative: discussion of prompts is not a request to generate an image.
-_EXCLUDE = re.compile(r"(?:提示词|提示语|prompt|文案|教程|代码|如何|怎么|怎样|能否|能不能|可以吗|原理)", re.I)
-_INTENT = re.compile(r"(?:画|绘制|生成|制作|创作|设计|做)(?:一张|一个|一幅|张|幅|个|些)?(?:[^，。！？\n]{0,30}?)(?:图片|图像|图画|插画|海报|照片|壁纸|头像|封面|画|图)|(?:画|绘制)(?:一张|一幅|张|幅)?[^，。！？\n]{1,60}|\b(?:generate|create|draw|make)\s+(?:me\s+)?(?:an?\s+)?(?:image|picture|illustration|photo)\b", re.I)
+# 排除「流程图 / 图片描述 / 封面文案」这类文本或图表请求，避免误走生图接口。
+_EXCLUDE = re.compile(
+    r"(?:提示词|提示语|prompt|文案|教程|代码|如何|怎么|怎样|能否|能不能|可以吗|原理|"
+    r"画重点|划重点|"
+    r"流程图|架构图|思维导图|示意图|统计图|关系图|拓扑图|时序图|甘特图|"
+    r"类图|用例图|状态图|部署图|数据流图|泳道图|序列图|活动图|组件图|"
+    r"组织架构图|UML|ER\s*图|E-R\s*图|"
+    r"饼图|柱状图|折线图|图表|表格|图例|"
+    r"图片描述|图像描述|画面描述|图片说明|图像说明|图片分析|图像分析|"
+    r"图片链接|图像链接|图片风格|图像风格)",
+    re.I,
+)
+
+# 明确图片名词；不把裸「图 / 画」作为宾语，避免「生成流程图」误判。
+_IMAGE_NOUNS = r"(?:图片|图像|图画|插画|插图|海报|照片|壁纸|头像|封面)"
+
+# 三类明确意图：
+# 1) 生成/制作/设计等 + 图片名词（允许中间有少量修饰）；
+# 2) 「生成一张图 / 做一幅画」这类量词 + 裸图/画，且后面是句末或标点；
+# 3) 「画一只猫 / 绘制一幅插画」这类绘画动词；
+# 4) 英文 generate/create/draw/make/design + image 名词。
+_INTENT = re.compile(
+    rf"(?:画|绘制|生成|制作|创作|设计|做)(?:一张|一个|一幅|张|幅|个|些)?"
+    rf"(?:[^，。！？\n]{{0,30}}?){_IMAGE_NOUNS}"
+    rf"|(?:生成|制作|创作|设计|做)(?:一张|一幅|一个|张|幅|个)(?:图|画)(?=$|[，。！？\s])"
+    rf"|(?:画|绘制)(?:一张|一幅|张|幅|一个|只|位)?[^，。！？\n]{{1,60}}"
+    rf"|\b(?:generate|create|draw|make|design)\s+(?:me\s+)?(?:an?\s+)?"
+    rf"(?:image|picture|illustration|photo|artwork|poster|avatar|wallpaper)\b",
+    re.I,
+)
 
 
 def image_prompt(messages: list[dict]) -> str | None:

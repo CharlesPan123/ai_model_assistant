@@ -13,8 +13,36 @@ from ai_model_assistant.model_router import ModelRouter, AllModelsExhaustedError
 def test_image_intent():
     assert image_prompt([{"role": "user", "content": "生成一张猫的图片"}])
     assert image_prompt([{"role": "user", "content": "画一只猫"}])
+    assert image_prompt([{"role": "user", "content": "生成一张图"}])
+    assert image_prompt([{"role": "user", "content": "绘制一幅插画"}])
+    assert image_prompt([{"role": "user", "content": "设计一个封面"}])
+    assert image_prompt([{"role": "user", "content": "generate an image of a cat"}])
+    assert image_prompt([{"role": "user", "content": "create a picture"}])
     assert not image_prompt([{"role": "user", "content": "帮我写一段生图提示词"}])
     assert not image_prompt([{"role": "user", "content": "如何生成图片"}])
+    assert not image_prompt([{"role": "user", "content": "生成流程图"}])
+    assert not image_prompt([{"role": "user", "content": "生成架构图"}])
+    assert not image_prompt([{"role": "user", "content": "生成思维导图"}])
+    assert not image_prompt([{"role": "user", "content": "生成图片描述"}])
+    assert not image_prompt([{"role": "user", "content": "生成图片说明"}])
+    assert not image_prompt([{"role": "user", "content": "设计一个封面文案"}])
+    assert not image_prompt([{"role": "user", "content": "画一张流程图"}])
+    assert not image_prompt([{"role": "user", "content": "制作一个表格"}])
+    assert not image_prompt([{"role": "user", "content": "画重点"}])
+    assert not image_prompt([{"role": "user", "content": "画一个类图"}])
+    assert not image_prompt([{"role": "user", "content": "画一个 UML 用例图"}])
+    assert not image_prompt([{"role": "user", "content": "画一个时序图"}])
+    # 排除词只针对「画重点 / 划重点」，正文里出现「重点」不影响生图判断
+    assert image_prompt([{"role": "user", "content": "生成一张图片，重点是猫"}])
+
+
+def test_router_reports_image_candidates():
+    chat_only = build_candidates_from_configs({"siliconflow": {"api_key": "key", "models": "chat"}})
+    assert ModelRouter(chat_only).has_image_candidates() is False
+    with_image = build_candidates_from_configs(
+        {"siliconflow": {"api_key": "key", "models": "chat,image:picture"}}
+    )
+    assert ModelRouter(with_image).has_image_candidates() is True
 
 
 def test_candidates_separate_image_from_chat():

@@ -77,7 +77,8 @@ client_wants_usage = bool(
 ```
 
 - `stream` 为假：走现有 `route()`，行为不变。
-- `stream` 为真且命中原生图模型（`image_prompt(messages)` 为真）：沿用现有非流式 JSON 返回（图片不走流式，文档注明）。
+- 生图意图（`image_prompt(messages)` 为真）仅在 `router.has_image_candidates()` 为真时进入 `route_image()`；未配置任何 `image:` 候选时回退普通聊天，避免普通文本请求被误判后直接 503，并记录 info 日志。
+- `stream` 为真且命中已配置的生图模型：沿用现有非流式 JSON 返回（图片不走流式，文档注明）。
 - `stream` 为真：走 `router.route_stream(...)`，响应 `Content-Type: text/event-stream; charset=utf-8`。
 
 SSE 响应头（由 `StreamRelay` 在 header 提交时写出）：
@@ -394,7 +395,7 @@ class LanePool:
 - 捕获 `ProviderError` 后：`policy = classify(exc)`；`rest_until = health.record_failure(...)`（`policy.failover` 或 `stream` 场景外均安全）；attempt 增加 `rest_until`；`if policy.failover: continue`；否则 `raise RequestRejectedError(policy)`。
 - `RequestRejectedError`（放 `error_policy.py` 或 `model_router.py`）：携带 `policy`、`attempts`、`failover_count`。`server._post_chat` 捕获它 → 记录 `log_call(status="failed", ...)` → `_send_openai_error(policy.client_http_status, policy.message, "invalid_request_error", policy.kind, attempts=...)`（如 `context_length_exceeded`）。
 - 上下文超长：`policy.kind == "context_overflow"` 且仍有后续候选 → 不冷却、继续；如果循环结束全部失败且**没有**任何候选成功，且所有失败均为 `context_overflow`/被跳过 → 抛 `RequestRejectedError`（400）。实现上：循环中记录 `saw_overflow`；结束时若 `saw_overflow` 且没有"实质失败"（网络/冷却/额度等）则按 400 返回，否则维持 503 `all_models_exhausted`。
-- 图片路由 `route_image()` 不改，仍按原逻辑（可后续再接入 health/context）。
+- 图片路由 `route_image()` 本身不改；`server._post_chat` 仅在 `router.has_image_candidates()` 为真时进入图片路由，否则按聊天处理。
 
 ---
 
