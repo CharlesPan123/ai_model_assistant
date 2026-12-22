@@ -28,6 +28,35 @@ def _parse_attempts(raw: object) -> list[dict]:
     return value if isinstance(value, list) else []
 
 
+def last_attempt_target(attempts: list[dict] | None) -> tuple[str, str, str]:
+    """从逐次尝试明细里取最后一次实际调用的厂商 / 模型。
+
+    失败请求据此在「厂商 / 模型」列仍写上最后尝试的模型；优先取非 skipped 的明细，
+    若全部被跳过则退回最后一个带模型的明细。
+    """
+    items = [item for item in (attempts or []) if isinstance(item, dict)]
+
+    def pick(item: dict) -> tuple[str, str, str]:
+        provider = str(item.get("provider") or "")
+        return (
+            provider,
+            str(item.get("provider_name") or "") or PROVIDER_NAMES.get(provider, provider),
+            str(item.get("model") or ""),
+        )
+
+    for item in reversed(items):
+        if str(item.get("status") or "") == "skipped":
+            continue
+        provider, provider_name, model = pick(item)
+        if provider or model:
+            return provider, provider_name, model
+    for item in reversed(items):
+        provider, provider_name, model = pick(item)
+        if provider or model:
+            return provider, provider_name, model
+    return "", "", ""
+
+
 def analyze_attempts(rows: list[dict]) -> dict:
     """从调用日志的尝试明细重算统计口径，兼容历史错误数据。
 
@@ -463,9 +492,15 @@ def get_stats(
     *,
     user_id: int | None = None,
     api_key_id: str | None = None,
-    recent_limit: int = 50,
+    recent_page: int = 1,
+    recent_page_size: int = 5,
+    recent_limit: int | None = None,
 ) -> dict:
-    """返回用量总览、按厂商/模型、按 API Key、按用户汇总及最近调用记录。"""
+    """返回用量总览、按厂商/模型、按 API Key、按用户汇总及分页后的最近调用记录。
+
+    ``recent_page`` / ``recent_page_size`` 控制最近调用记录分页（默认每页 5 条）；
+    ``recent_limit`` 为兼容旧调用保留，传入时等价于 ``recent_page_size``。
+    """
 
     def where(alias: str) -> tuple[str, list[Any]]:
         condition, params = _build_filters(user_id, api_key_id)
@@ -547,6 +582,26 @@ def get_stats(
         totals["avg_duration_ms"] = (
             round(totals["total_duration_ms"] / totals["requests"]) if totals["requests"] else 0
         )
+
+        # 最近调用记录分页（默认每页 5 条；页码越界时夹到最后一页）
+        try:
+            page_size = int(recent_page_size)
+        except (TypeError, ValueError):
+            page_size = 5
+        if recent_limit is not None:
+            try:
+                page_size = int(recent_limit)
+            except (TypeError, ValueError):
+                page_size = 5
+        page_size = max(1, min(page_size, 200))
+        total_recent = int(totals["requests"])
+        total_pages = max(1, (total_recent + page_size - 1) // page_size)
+        try:
+            page = int(recent_page)
+        except (TypeError, ValueError):
+            page = 1
+        page = max(1, min(page, total_pages))
+        recent_offset = (page - 1) * page_size
 
         cursor.execute(
             f"""
@@ -665,9 +720,9 @@ def get_stats(
             LEFT JOIN api_keys k ON k.id = l.api_key_id
             WHERE {condition}
             ORDER BY l.id DESC
-            LIMIT %s
+            LIMIT %s OFFSET %s
             """,
-            params + [max(1, min(int(recent_limit), 200))],
+            params + [page_size, recent_offset],
         )
         recent_rows = cursor.fetchall() or []
         attempts_by_request: dict[object, list[dict]] = {}
@@ -699,6 +754,16 @@ def get_stats(
                     for item in analysis["attempts_by_id"].get(row["id"], [])
                     if isinstance(item, dict)
                 ]
+            provider = str(row["provider"] or "")
+            provider_name = str(row["provider_name"] or "")
+            model = str(row["model"] or "")
+            if row["status"] != "pending" and not (provider or model):
+                # 失败/历史记录若主表未写厂商模型，则从逐次明细回填最后尝试的模型
+                fallback_provider, fallback_name, fallback_model = last_attempt_target(attempts)
+                if fallback_provider or fallback_model:
+                    provider = provider or fallback_provider
+                    provider_name = provider_name or fallback_name
+                    model = model or fallback_model
             recent.append(
                 {
                     "id": row["id"],
@@ -706,10 +771,10 @@ def get_stats(
                     "username": row["username"] or "未知",
                     "api_key_id": row["api_key_id"],
                     "key_name": row["key_name"] or "(已删除)",
-                    "provider": row["provider"],
-                    "provider_name": row["provider_name"]
-                    or PROVIDER_NAMES.get(row["provider"], row["provider"]),
-                    "model": row["model"],
+                    "provider": provider,
+                    "provider_name": provider_name
+                    or PROVIDER_NAMES.get(provider, provider),
+                    "model": model,
                     "status": row["status"],
                     "duration_ms": int(row["duration_ms"] or 0),
                     "first_token_ms": int(row.get("first_token_ms") or 0),
@@ -731,4 +796,8 @@ def get_stats(
         "by_user": by_user,
         "by_attempt": analysis["by_attempt"],
         "recent": recent,
+        "recent_total": total_recent,
+        "recent_page": page,
+        "recent_page_size": page_size,
+        "recent_total_pages": total_pages,
     }

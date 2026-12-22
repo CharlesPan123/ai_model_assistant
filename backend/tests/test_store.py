@@ -522,3 +522,80 @@ def test_p0_usage_fields_and_health_persistence_roundtrip(mysql_config, mysql_co
     assert cleared.failure_streak == 0
     assert cleared.fail_count == 0
     assert cleared.last_success_at == pytest.approx(1500.0, abs=0.01)
+
+
+def test_get_stats_recent_pagination_and_failed_attempt_target(mysql_conn) -> None:
+    """最近调用记录默认每页 5 条；失败日志 provider/model 缺失时从逐次明细回填。"""
+    user = auth.register_user(mysql_conn, "alice", "secret123")
+    key, _ = api_keys.create_key(mysql_conn, user["id"], "pager")
+    for _ in range(7):
+        usage.log_request(
+            mysql_conn,
+            user_id=user["id"],
+            api_key_id=key["id"],
+            provider="zhipu",
+            provider_name="智谱 BigModel",
+            model="glm-4-flash",
+            status="success",
+            duration_ms=100,
+            failover_count=0,
+            attempts=[],
+        )
+    usage.log_request(
+        mysql_conn,
+        user_id=user["id"],
+        api_key_id=key["id"],
+        provider="",
+        provider_name="",
+        model="",
+        status="failed",
+        duration_ms=10,
+        failover_count=1,
+        attempts=[
+            {
+                "provider": "zhipu",
+                "provider_name": "智谱 BigModel",
+                "model": "glm-4-flash",
+                "status": "error",
+                "error_kind": "quota",
+            },
+            {
+                "provider": "groq",
+                "provider_name": "Groq",
+                "model": "llama-free",
+                "status": "error",
+                "error_kind": "server",
+            },
+            {
+                "provider": "siliconflow",
+                "provider_name": "硅基流动",
+                "model": "skipped-model",
+                "status": "skipped",
+                "error_kind": "cooldown",
+            },
+        ],
+        error="all failed",
+    )
+
+    default = usage.get_stats(mysql_conn, user_id=user["id"])
+    assert default["recent_total"] == 8
+    assert default["recent_page"] == 1
+    assert default["recent_page_size"] == 5
+    assert default["recent_total_pages"] == 2
+    assert len(default["recent"]) == 5
+    latest = default["recent"][0]
+    # 优先取最后一次实际调用（非 skipped）的模型
+    assert latest["provider"] == "groq"
+    assert latest["provider_name"] == "Groq"
+    assert latest["model"] == "llama-free"
+
+    second = usage.get_stats(mysql_conn, user_id=user["id"], recent_page=2)
+    assert [item["model"] for item in second["recent"]] == ["glm-4-flash"] * 3
+    assert second["recent_page"] == 2
+
+    clamped = usage.get_stats(
+        mysql_conn, user_id=user["id"], recent_page=99, recent_page_size=3
+    )
+    assert clamped["recent_page"] == 3
+    assert clamped["recent_total_pages"] == 3
+    assert len(clamped["recent"]) == 2

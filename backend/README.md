@@ -8,7 +8,7 @@ Python 后端（MySQL + PyMySQL），提供：
 - 统一 OpenAI 兼容接口 `POST /v1/chat/completions`：按 API Key 所属用户的配置与优先级尝试免费模型渠道，模型免费期已过或调用失败（限流 / 额度耗尽 / 密钥失效等）时自动切换到下一个，并携带完整上下文
 - 错误分类与冷却：区分可切换 / 不可切换错误，`Retry-After` 与指数退避冷却持久化到 `candidate_health`；请求前按模型上下文窗口预检；同一候选并发受限
 - 流式响应（SSE）：`stream: true` 时在首个有意义内容提交前可无感切换上游，提交后失败不再切换；支持 `stream_options.include_usage`
-- 用量统计：按 API Key、按厂商 / 模型统计当前用户自己的请求数、累计耗时、自动切换次数、Token 用量与最近调用记录（含跳过原因、首 token 延迟、提交标记与冷却截止时间）
+- 用量统计：按 API Key、按厂商 / 模型统计当前用户自己的请求数、累计耗时、自动切换次数、Token 用量与最近调用记录（含跳过原因、首 token 延迟、提交标记与冷却截止时间；失败请求同样记录最后尝试的厂商 / 模型；最近调用记录支持分页，默认每页 5 条）
 - 全功能按用户（租户）隔离：管理员与其他角色权限完全一致，每个账户只能看到并使用自己的 API Key、厂商配置、模型路由、调用日志与统计
 - MySQL 存储：启动时自动建库建表（`ai_model_assistant`），所有表与字段均带中文注释
 
@@ -215,7 +215,7 @@ docker compose -f docker-compose.yml -f docker-compose.with-mysql.yml up -d --bu
 | `POST` | `/api/keys` | 登录 | `{"name"}` 为当前用户创建 API Key，响应中 `key` 为完整明文（仅此一次） |
 | `DELETE` | `/api/keys/<id>` | 登录 | 删除（软吊销）自己的 API Key；不能删除他人 Key（管理员同样不可） |
 | `POST` | `/api/usage/report` | 项目 API Key | 外部工作流上报一次模型调用（Bearer `sk-aima-...`），立即写入统计 |
-| `GET` | `/api/stats` | 登录 | 仅返回当前用户自己的用量统计；支持 `&key_id=<id>`（`scope` 参数不再生效，始终按用户隔离） |
+| `GET` | `/api/stats` | 登录 | 仅返回当前用户自己的用量统计；支持 `&key_id=<id>`（`scope` 参数不再生效，始终按用户隔离）；最近调用记录分页：`&recent_page=<页码>&recent_page_size=<每页条数>`（默认第 1 页、每页 5 条），响应附带 `recent_total` / `recent_page` / `recent_page_size` / `recent_total_pages` |
 | `GET` | `/api/providers` | 登录 | 当前用户已加载的模型渠道及状态，附 `known_providers`（全部内置厂商的官网地址、是否已配置等） |
 | `GET` | `/api/provider-configs` | 登录 | 查看当前用户自己的厂商配置（厂商 API Key 仅返回脱敏信息） |
 | `PUT` | `/api/provider-configs/<id>` | 登录 | 保存当前用户自己的厂商配置并立即重载其专属路由 |

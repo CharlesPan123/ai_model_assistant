@@ -51,7 +51,10 @@ export const api = {
   createKey: (name) => request('/keys', { method: 'POST', body: { name } }),
   deleteKey: (id) => request(`/keys/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 
-  getStats: () => request('/stats'),
+  getStats: ({ page = 1, pageSize = 5 } = {}) =>
+    request(
+      `/stats?recent_page=${encodeURIComponent(page)}&recent_page_size=${encodeURIComponent(pageSize)}`
+    ),
   getProviders: () => request('/providers'),
 
   listClaimTasks: () => request('/claim-tasks'),

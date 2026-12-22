@@ -790,6 +790,42 @@ code {
   word-break: break-word;
 }
 
+/* 最近调用记录分页 */
+.pager {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  margin-top: 10px;
+  font-size: 13px;
+}
+
+.pager-size {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.pager-size select {
+  padding: 5px 8px;
+  color: #374151;
+  font-size: 13px;
+  background: #fff;
+  border: 1px solid #d1d5db;
+  border-radius: 6px;
+}
+
+.pager-actions {
+  display: inline-flex;
+  gap: 8px;
+}
+
+.pager-btn {
+  padding: 6px 12px;
+  font-size: 13px;
+}
+
 /* 最近调用记录：逐次尝试明细（默认折叠，点击展开） */
 .attempts-cell {
   min-width: 170px;

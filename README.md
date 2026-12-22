@@ -14,7 +14,7 @@ AI 模型助手全栈项目：登录注册 + 多租户个人空间，签发每�
   - 请求发出前按模型上下文窗口预检，放不下的候选直接跳过；切换时携带同一份完整对话上下文，新厂商可以接着上文继续回答
   - 支持 `stream: true` 的 SSE 流式响应（OpenAI Chat Completions 兼容）：首个有意义内容发出前仍可无感切换上游，提交后失败返回 SSE 错误事件，不再切换
   - 直到所有已接入的免费模型都在冷却 / 过期，返回明确错误（全部放不下时为 `400 context_length_exceeded`，否则为 `503 all_models_exhausted`）并在冷却结束后自动恢复
-- **用量统计**：按当前账户、按 API Key、按厂商 / 模型统计请求数、成功率、累计调用耗时、平均耗时、自动切换次数、Token 用量、最近调用记录（含跳过原因、首 token 耗时、是否已提交与冷却截止时间，仅本人可见）
+- **用量统计**：按当前账户、按 API Key、按厂商 / 模型统计请求数、成功率、累计调用耗时、平均耗时、自动切换次数、Token 用量、最近调用记录（含跳过原因、首 token 耗时、是否已提交与冷却截止时间；失败请求同样记录最后尝试的厂商 / 模型，最近调用记录支持分页且默认每页 5 条，仅本人可见）
 - **模型渠道状态**：`/api/providers` 与后台页面展示当前账户已加载模型的状态（可用 / 冷却中 / 免费期已过）、上下文窗口、冷却截止时间与原因
 - **统一 OpenAI 兼容入口**：`POST /v1/chat/completions`，用项目签发的 `sk-aima-...` 作为 Bearer Key 即可调用
 - **MySQL 存储**：数据库 `ai_model_assistant`，共 10 张表（`users`、`sessions`、`api_keys`、`provider_configs`、`usage_logs`、`usage_attempts`、`claim_tasks`、`router_state`、`candidate_health`、`model_catalog`），所有表与字段均有完整中文注释；旧库启动时自动幂等迁移

@@ -549,6 +549,8 @@ def _migrate_p0_columns(cursor) -> None:
 - `start_attempt` 不变；`finish_attempt` / `log_attempt_event` 增加可选 `first_token_ms=0, committed=False, rest_until: float | None = None`，SQL 写入对应列（`rest_until` 用 `db.epoch_to_db` 转 UTC naive datetime）。
 - `_format_attempt_row` / `_normalize_attempt_item` 返回并保留：`first_token_ms`（int）、`committed`（bool，MySQL TINYINT → bool）、`rest_until`（epoch float 或 None）。`analyze_attempts` 的 `by_attempt` 统计不变（新字段不影响旧统计口径）。
 - `get_stats` 的 `recent[].attempts` 自动带上新字段（来自 `usage_attempts`，旧数据回落 `attempts_json`）。
+- 失败请求（`RequestRejectedError` / `AllModelsExhaustedError`）同样写入最后尝试的 `provider` / `provider_name` / `model`（`usage.last_attempt_target`），`recent` 读取时也会在旧日志字段为空时用逐次明细回填，便于看出切换经过的模型。
+- `get_stats` 支持最近调用记录分页（`recent_page` / `recent_page_size`，默认每页 5 条），返回 `recent_total` / `recent_page` / `recent_page_size` / `recent_total_pages`；`/api/stats` 对应查询参数 `recent_page` / `recent_page_size`。
 
 ### 7.2 `server.py`
 

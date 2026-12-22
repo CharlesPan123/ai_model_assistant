@@ -13,6 +13,12 @@ const error = ref('')
 const stats = ref(null)
 const showAttemptDetails = ref(false)
 const refreshing = ref(false)
+// 最近调用记录分页（服务端分页，默认每页 5 条）
+const recentPage = ref(1)
+const recentPageSize = ref(5)
+const recentTotal = ref(0)
+const recentTotalPages = ref(1)
+const recentPageSizes = [5, 10, 20, 50]
 // 最近调用记录里「逐次尝试」默认折叠，只按记录 id 记忆被展开的行；自动刷新不会重置
 const expandedAttemptIds = ref(new Set())
 let refreshTimer = null
@@ -55,7 +61,14 @@ async function load({ silent = false } = {}) {
     error.value = ''
   }
   try {
-    stats.value = await api.getStats()
+    const data = await api.getStats({
+      page: recentPage.value,
+      pageSize: recentPageSize.value,
+    })
+    stats.value = data
+    recentPage.value = data.recent_page || 1
+    recentTotal.value = data.recent_total || 0
+    recentTotalPages.value = data.recent_total_pages || 1
     error.value = ''
   } catch (err) {
     if (!silent) error.value = err.message || '加载失败'
@@ -63,6 +76,21 @@ async function load({ silent = false } = {}) {
     refreshing.value = false
     loading.value = false
   }
+}
+
+function goRecentPage(page) {
+  const target = Math.min(Math.max(1, page), recentTotalPages.value)
+  if (target === recentPage.value) return
+  recentPage.value = target
+  load()
+}
+
+function changeRecentPageSize(event) {
+  const size = Number(event.target.value)
+  if (!Number.isFinite(size) || size <= 0) return
+  recentPageSize.value = size
+  recentPage.value = 1
+  load()
 }
 
 function refreshIfVisible() {
@@ -130,6 +158,7 @@ const attemptReasonLabels = {
   invalid_request: '请求参数错误',
   content_filter: '内容审核拦截',
   unsupported: '不支持流式',
+  image_unsupported: '该模型不支持生图',
 }
 const attemptReasonLabel = (kind) => attemptReasonLabels[kind] || kind || '—'
 </script>
@@ -391,6 +420,34 @@ const attemptReasonLabel = (kind) => attemptReasonLabels[kind] || kind || '—'
             </tr>
           </tbody>
         </table>
+      </div>
+      <div class="pager">
+        <span class="muted">共 {{ formatNumber(recentTotal) }} 条记录</span>
+        <label class="muted pager-size">
+          每页
+          <select :value="recentPageSize" :disabled="refreshing" @change="changeRecentPageSize">
+            <option v-for="size in recentPageSizes" :key="size" :value="size">{{ size }} 条</option>
+          </select>
+        </label>
+        <span class="muted">第 {{ recentPage }} / {{ recentTotalPages }} 页</span>
+        <div class="pager-actions">
+          <button
+            class="ghost-btn pager-btn"
+            type="button"
+            :disabled="recentPage <= 1 || refreshing"
+            @click="goRecentPage(recentPage - 1)"
+          >
+            上一页
+          </button>
+          <button
+            class="ghost-btn pager-btn"
+            type="button"
+            :disabled="recentPage >= recentTotalPages || refreshing"
+            @click="goRecentPage(recentPage + 1)"
+          >
+            下一页
+          </button>
+        </div>
       </div>
     </template>
 

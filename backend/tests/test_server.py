@@ -418,10 +418,74 @@ def test_image_intent_all_models_unavailable_returns_503(server_env) -> None:
         ("llama-free", "error", "image_unsupported")
     ]
     status, _, stats = admin.request("GET", "/api/stats")
-    attempts = stats["recent"][0]["attempts"]
+    latest = stats["recent"][0]
+    attempts = latest["attempts"]
     assert [(a["model"], a["status"], a["error_kind"]) for a in attempts] == [
         ("llama-free", "error", "image_unsupported")
     ]
+    # 失败请求同样写上最后尝试的厂商 / 模型，便于看出尝试过哪些模型
+    assert latest["provider"] == "groq"
+    assert latest["provider_name"] == "Groq"
+    assert latest["model"] == "llama-free"
+
+
+def test_stats_recent_records_pagination(server_env, mysql_conn) -> None:
+    """最近调用记录支持分页：默认每页 5 条，支持指定页码 / 每页条数。"""
+    base_url, _, _ = server_env
+    admin = HttpClient(base_url)
+    status, _, payload = admin.request(
+        "POST", "/api/auth/register", {"username": "alice", "password": "secret123"}
+    )
+    assert status == 201
+    user_id = payload["user"]["id"]
+    status, _, key_payload = admin.request("POST", "/api/keys", {"name": "pager"})
+    assert status == 201
+    key_id = key_payload["item"]["id"]
+    for index in range(12):
+        usage.log_request(
+            mysql_conn,
+            user_id=user_id,
+            api_key_id=key_id,
+            provider="zhipu",
+            provider_name="智谱 BigModel",
+            model=f"model-{index}",
+            status="success",
+            duration_ms=100,
+            failover_count=0,
+            attempts=[],
+        )
+
+    status, _, first = admin.request("GET", "/api/stats")
+    assert status == 200
+    assert first["recent_total"] == 12
+    assert first["recent_page"] == 1
+    assert first["recent_page_size"] == 5
+    assert first["recent_total_pages"] == 3
+    assert [item["model"] for item in first["recent"]] == [
+        f"model-{index}" for index in range(11, 6, -1)
+    ]
+
+    status, _, second = admin.request("GET", "/api/stats?recent_page=2&recent_page_size=5")
+    assert status == 200
+    assert second["recent_page"] == 2
+    assert [item["model"] for item in second["recent"]] == [
+        f"model-{index}" for index in range(6, 1, -1)
+    ]
+
+    # 页码越界时夹到最后一页
+    status, _, last = admin.request("GET", "/api/stats?recent_page=99&recent_page_size=5")
+    assert status == 200
+    assert last["recent_page"] == 3
+    assert [item["model"] for item in last["recent"]] == ["model-1", "model-0"]
+
+    # 非法参数回退默认值（第 1 页、每页 5 条）
+    status, _, fallback = admin.request(
+        "GET", "/api/stats?recent_page=oops&recent_page_size=oops"
+    )
+    assert status == 200
+    assert fallback["recent_page"] == 1
+    assert fallback["recent_page_size"] == 5
+    assert len(fallback["recent"]) == 5
 
 
 def test_admin_user_management_and_disable_login(server_env) -> None:
@@ -529,7 +593,13 @@ def test_all_models_unavailable_returns_503_and_logs(server_env) -> None:
     assert status == 200
     assert stats["totals"]["requests"] == 1 and stats["totals"]["failed"] == 1
     assert stats["totals"]["failover_count"] == 1
-    assert "耗尽" in stats["recent"][0]["error"]
+    failed = stats["recent"][0]
+    assert "耗尽" in failed["error"]
+    # 失败日志也记录最后尝试的模型（zhipu 失败后切换到 groq）
+    assert failed["provider"] == "groq"
+    assert failed["provider_name"] == "Groq"
+    assert failed["model"] == "llama-free"
+    assert [a["model"] for a in failed["attempts"]] == ["glm-4-flash", "llama-free"]
 
 
 def test_disabled_provider_is_never_routed_even_after_out_of_band_db_change(

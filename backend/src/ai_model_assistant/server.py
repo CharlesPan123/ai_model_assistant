@@ -528,6 +528,25 @@ def _sync_preferred_safely(
         )
 
 
+def _query_int(
+    query: dict[str, list[str]],
+    name: str,
+    default: int,
+    *,
+    minimum: int = 1,
+    maximum: int = 200,
+) -> int:
+    """解析查询参数里的整数；缺省或非法时回退默认值，并夹紧到合法范围。"""
+    raw = ((query.get(name) or [""])[0] or "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        return default
+    return max(minimum, min(value, maximum))
+
+
 def normalize_messages(raw: object) -> tuple[list[dict] | None, str | None]:
     if not isinstance(raw, list) or not raw:
         return None, "messages 必须是非空数组"
@@ -997,7 +1016,15 @@ def make_handler(app: AppContext) -> type[BaseHTTPRequestHandler]:
             if user is None:
                 return
             key_id = ((query.get("key_id") or [""])[0] or "").strip() or None
-            data = usage.get_stats(conn, user_id=user["id"], api_key_id=key_id)
+            recent_page = _query_int(query, "recent_page", 1, minimum=1, maximum=1_000_000)
+            recent_page_size = _query_int(query, "recent_page_size", 5, minimum=1, maximum=200)
+            data = usage.get_stats(
+                conn,
+                user_id=user["id"],
+                api_key_id=key_id,
+                recent_page=recent_page,
+                recent_page_size=recent_page_size,
+            )
             self._send_json(HTTPStatus.OK, data)
 
         def _get_providers(self, conn: pymysql.connections.Connection) -> None:
@@ -1399,8 +1426,12 @@ def make_handler(app: AppContext) -> type[BaseHTTPRequestHandler]:
                     )
             except RequestRejectedError as exc:
                 _touch_last_used_safely(conn, self.context.db_config, record["id"])
+                provider, provider_name, model = usage.last_attempt_target(exc.attempts)
                 log_call(
                     status="failed",
+                    provider=provider,
+                    provider_name=provider_name,
+                    model=model,
                     failover_count=exc.failover_count,
                     attempts=exc.attempts,
                     error=str(exc),
@@ -1418,8 +1449,12 @@ def make_handler(app: AppContext) -> type[BaseHTTPRequestHandler]:
                 return
             except AllModelsExhaustedError as exc:  # noqa: PERF203
                 _touch_last_used_safely(conn, self.context.db_config, record["id"])
+                provider, provider_name, model = usage.last_attempt_target(exc.attempts)
                 log_call(
                     status="failed",
+                    provider=provider,
+                    provider_name=provider_name,
+                    model=model,
                     failover_count=exc.failover_count,
                     attempts=exc.attempts,
                     error=str(exc),
