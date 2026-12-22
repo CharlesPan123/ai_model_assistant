@@ -873,6 +873,44 @@ code {
   border-bottom: none;
 }
 
+.context-composition {
+  margin-top: 6px;
+  padding: 6px 8px;
+  border-top: 1px dashed var(--border, #e2e8f0);
+  font-size: 12px;
+}
+
+.context-title {
+  color: var(--muted);
+  margin-bottom: 4px;
+}
+
+.context-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 0;
+}
+
+.context-role {
+  flex: 0 0 60px;
+  color: var(--text, #1a202c);
+}
+
+.context-bar {
+  flex: 0 0 80px;
+  height: 6px;
+  border-radius: 3px;
+  background: var(--border, #e2e8f0);
+  overflow: hidden;
+}
+
+.context-bar-fill {
+  display: block;
+  height: 100%;
+  background: var(--accent, #3182ce);
+}
+
 .attempt-index {
   flex: 0 0 18px;
   color: var(--muted);

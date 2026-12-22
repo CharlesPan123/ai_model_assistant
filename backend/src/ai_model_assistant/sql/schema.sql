@@ -55,6 +55,7 @@ CREATE TABLE IF NOT EXISTS usage_logs (
     failover_count INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '自动切换模型的次数',
     stream TINYINT(1) NOT NULL DEFAULT 0 COMMENT '是否流式请求：1是 0否',
     attempts_json TEXT NULL COMMENT '各模型尝试明细（JSON 数组）',
+    context_json TEXT NULL COMMENT '上下文构成（JSON：按角色的 token/条数/图片分段数，不含原文）',
     prompt_tokens INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '输入 Token 数',
     completion_tokens INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '输出 Token 数',
     total_tokens INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '总 Token 数',

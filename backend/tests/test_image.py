@@ -41,6 +41,44 @@ def test_image_intent():
     assert image_prompt([{"role": "user", "content": "生成一张图片，重点是猫"}])
 
 
+def test_image_intent_variants():
+    """扩充常见中英文生图变体，减少"调用方只发 /v1"时的漏判。"""
+    for text in (
+        "来一张猫的图",
+        "draw a cat",
+        "make me a cat picture",
+        "paint a landscape",
+        "render an image of a dog",
+        "sketch a flower",
+    ):
+        assert image_prompt([{"role": "user", "content": text}]), text
+    # 图表/教程类仍须排除，避免误判
+    for text in (
+        "draw a flowchart",
+        "how to draw a cat",
+        "画一张流程图",
+        "generate a pie chart",
+    ):
+        assert not image_prompt([{"role": "user", "content": text}]), text
+
+
+def test_image_prompt_accepts_multimodal_content_without_crash():
+    """多模态（含图片）消息走视觉聊天，不能被当成生图意图而崩溃或误判。"""
+    vision = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "这张图里画的是什么"},
+                {"type": "image_url", "image_url": {"url": "https://example.test/cat.png"}},
+            ],
+        }
+    ]
+    assert image_prompt(vision) is None
+    # 纯文本分段数组仍按原逻辑判定生图意图
+    gen = [{"role": "user", "content": [{"type": "text", "text": "画一只猫"}]}]
+    assert image_prompt(gen) == "画一只猫"
+
+
 def test_image_prefix_is_legacy_compat_only():
     """生图能力由厂商决定：普通模型就是候选，旧的 image: 前缀仅做兼容剥离。"""
     candidates = build_candidates_from_configs(

@@ -26,25 +26,34 @@ _EXCLUDE = re.compile(
     r"组织架构图|UML|ER\s*图|E-R\s*图|"
     r"饼图|柱状图|折线图|图表|表格|图例|"
     r"图片描述|图像描述|画面描述|图片说明|图像说明|图片分析|图像分析|"
-    r"图片链接|图像链接|图片风格|图像风格)",
+    r"图片链接|图像链接|图片风格|图像风格|"
+    r"flowchart|mind\s*map|er\s*diagram|pie\s*chart|bar\s*chart|line\s*chart|"
+    r"how\s+to|tutorial|source\s*code)",
     re.I,
 )
 
 # 明确图片名词；不把裸「图 / 画」作为宾语，避免「生成流程图」误判。
 _IMAGE_NOUNS = r"(?:图片|图像|图画|插画|插图|海报|照片|壁纸|头像|封面)"
+_EN_IMAGE_NOUNS = (
+    r"(?:image|picture|illustration|photo|photograph|artwork|poster|avatar|wallpaper|drawing|painting)"
+)
+_EN_DRAW_VERBS = r"(?:draw|paint|sketch|render)"
 
-# 三类明确意图：
+# 明确意图：
 # 1) 生成/制作/设计等 + 图片名词（允许中间有少量修饰）；
-# 2) 「生成一张图 / 做一幅画」这类量词 + 裸图/画，且后面是句末或标点；
+# 2) 「生成一张图 / 做一幅画 / 来一张猫的图」这类量词 + 裸图/画，且后面是句末或标点；
 # 3) 「画一只猫 / 绘制一幅插画」这类绘画动词；
-# 4) 英文 generate/create/draw/make/design + image 名词。
+# 4) 英文 generate/create/make/design/render + image 名词（允许少量修饰）；
+# 5) 英文 draw/paint/sketch + 任意对象（绘画动词几乎只用于出图）。
 _INTENT = re.compile(
     rf"(?:画|绘制|生成|制作|创作|设计|做)(?:一张|一个|一幅|张|幅|个|些)?"
     rf"(?:[^，。！？\n]{{0,30}}?){_IMAGE_NOUNS}"
-    rf"|(?:生成|制作|创作|设计|做)(?:一张|一幅|一个|张|幅|个)(?:图|画)(?=$|[，。！？\s])"
+    rf"|(?:生成|制作|创作|设计|做|来)(?:一张|一幅|一个|张|幅|个)(?:[^，。！？\n]{{0,30}}?)(?:图|画)(?=$|[，。！？\s])"
     rf"|(?:画|绘制)(?:一张|一幅|张|幅|一个|只|位)?[^，。！？\n]{{1,60}}"
-    rf"|\b(?:generate|create|draw|make|design)\s+(?:me\s+)?(?:an?\s+)?"
-    rf"(?:image|picture|illustration|photo|artwork|poster|avatar|wallpaper)\b",
+    rf"|\b(?:generate|create|make|design|render)\s+(?:me\s+)?(?:an?\s+)?"
+    rf"[\w\s-]{{0,30}}?{_EN_IMAGE_NOUNS}\b"
+    rf"|\b{_EN_DRAW_VERBS}\s+(?:me\s+)?(?:an?\s+)?[^，。！？\n]{{1,60}}"
+    rf"(?:{_EN_IMAGE_NOUNS}|\b(?:cat|dog|flower|landscape|person|animal|bird|house)\b)",
     re.I,
 )
 
@@ -52,7 +61,21 @@ _INTENT = re.compile(
 def image_prompt(messages: list[dict]) -> str | None:
     if not messages or messages[-1].get("role") != "user":
         return None
-    text = messages[-1].get("content", "").strip()
+    content = messages[-1].get("content", "")
+    if isinstance(content, list):
+        # 多模态消息（含 image_url）是视觉问答，不是生图请求：交给聊天模型处理。
+        # 生图接口只接受文本 prompt，把图片消息发过去会丢失图片、答非所问。
+        if any(isinstance(p, dict) and p.get("type") in ("image_url", "input_image") for p in content):
+            return None
+        text = "\n".join(
+            p["text"]
+            for p in content
+            if isinstance(p, dict) and p.get("type") == "text" and isinstance(p.get("text"), str)
+        ).strip()
+    elif isinstance(content, str):
+        text = content.strip()
+    else:
+        return None
     return text if text and not _EXCLUDE.search(text) and _INTENT.search(text) else None
 
 

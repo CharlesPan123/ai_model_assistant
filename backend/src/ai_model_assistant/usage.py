@@ -28,6 +28,17 @@ def _parse_attempts(raw: object) -> list[dict]:
     return value if isinstance(value, list) else []
 
 
+def _parse_context(raw: object) -> dict:
+    """把 context_json 解析为构成对象；空值或损坏数据返回空字典。"""
+    if not raw:
+        return {}
+    try:
+        value = json.loads(raw) if isinstance(raw, str) else raw
+    except (ValueError, TypeError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
 def last_attempt_target(attempts: list[dict] | None) -> tuple[str, str, str]:
     """从逐次尝试明细里取最后一次实际调用的厂商 / 模型。
 
@@ -166,6 +177,7 @@ def log_request(
     error: str = "",
     stream: bool = False,
     first_token_ms: int = 0,
+    context: dict | None = None,
 ) -> int:
     """记录一次统一接口调用（无论成功失败），返回日志 ID。"""
     with conn.cursor() as cursor:
@@ -173,9 +185,9 @@ def log_request(
             """
             INSERT INTO usage_logs (
                 user_id, api_key_id, provider, provider_name, model, status,
-                duration_ms, first_token_ms, failover_count, stream, attempts_json,
+                duration_ms, first_token_ms, failover_count, stream, attempts_json, context_json,
                 prompt_tokens, completion_tokens, total_tokens, error, created_at
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             """,
             (
                 user_id,
@@ -189,6 +201,7 @@ def log_request(
                 max(0, int(failover_count)),
                 1 if stream else 0,
                 json.dumps(attempts, ensure_ascii=False),
+                json.dumps(context, ensure_ascii=False) if context is not None else None,
                 max(0, int(prompt_tokens)),
                 max(0, int(completion_tokens)),
                 max(0, int(total_tokens)),
@@ -246,6 +259,7 @@ def finish_request(
     error: str = "",
     stream: bool | None = None,
     first_token_ms: int = 0,
+    context: dict | None = None,
 ) -> None:
     """补齐「进行中」记录的最终结果（记录实际执行的厂商与模型）。"""
     with conn.cursor() as cursor:
@@ -258,6 +272,7 @@ def finish_request(
             "first_token_ms = %s",
             "failover_count = %s",
             "attempts_json = %s",
+            "context_json = %s",
             "prompt_tokens = %s",
             "completion_tokens = %s",
             "total_tokens = %s",
@@ -272,6 +287,7 @@ def finish_request(
             max(0, int(first_token_ms)),
             max(0, int(failover_count)),
             json.dumps(attempts, ensure_ascii=False),
+            json.dumps(context, ensure_ascii=False) if context is not None else None,
             max(0, int(prompt_tokens)),
             max(0, int(completion_tokens)),
             max(0, int(total_tokens)),
@@ -714,7 +730,7 @@ def get_stats(
                 l.provider, l.provider_name, l.model, l.status, l.duration_ms,
                 l.first_token_ms, l.stream,
                 l.failover_count, l.prompt_tokens, l.completion_tokens, l.total_tokens,
-                l.error, l.created_at
+                l.context_json, l.error, l.created_at
             FROM usage_logs l
             LEFT JOIN users u ON u.id = l.user_id
             LEFT JOIN api_keys k ON k.id = l.api_key_id
@@ -786,6 +802,7 @@ def get_stats(
                     "error": row["error"],
                     "created_at": db_to_epoch(row["created_at"]),
                     "attempts": attempts,
+                    "context": _parse_context(row.get("context_json")),
                 }
             )
 

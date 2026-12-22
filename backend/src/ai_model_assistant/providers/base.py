@@ -9,7 +9,8 @@ from typing import Iterator, Literal, TypedDict
 
 class ChatMessage(TypedDict):
     role: Literal["system", "user", "assistant"]
-    content: str
+    # 纯文本为 str；视觉请求为 OpenAI 标准分段数组（text / image_url）。
+    content: object
 
 
 @dataclass

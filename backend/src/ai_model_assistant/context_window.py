@@ -135,6 +135,35 @@ def estimate_messages_tokens(messages: Iterable[object]) -> int:
     return total
 
 
+def analyze_context_composition(messages: Iterable[object]) -> dict:
+    """按角色统计上下文构成，只返回数字（token / 条数 / 图片分段数），不含任何原文。
+
+    用于用量页的"上下文构成"展示：让用户看出提示词里 system / user / assistant
+    各占多少，而服务端不保存提示词文字（符合隐私承诺）。
+    """
+    by_role: dict[str, dict] = {}
+    for message in messages or []:
+        if not isinstance(message, Mapping):
+            continue
+        role = str(message.get("role") or "unknown")
+        bucket = by_role.setdefault(
+            role, {"tokens": 0, "messages": 0, "image_parts": 0}
+        )
+        bucket["messages"] += 1
+        content = message.get("content")
+        if isinstance(content, list):
+            for part in content:
+                if isinstance(part, Mapping):
+                    part_type = str(part.get("type") or "")
+                    if part_type in ("image_url", "input_image"):
+                        bucket["image_parts"] += 1
+        bucket["tokens"] += estimate_content_tokens(content)
+    return {
+        "total_tokens": estimate_messages_tokens(messages),
+        "by_role": by_role,
+    }
+
+
 def estimate_required_tokens(
     messages: Iterable[object],
     options: dict | None,

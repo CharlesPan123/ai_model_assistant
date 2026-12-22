@@ -127,6 +127,23 @@ function activeAttempt(item) {
   return item.attempts[item.attempts.length - 1]
 }
 
+// 上下文构成：按角色汇总 token 占比（只含统计数字，不含提示词原文）
+const ROLE_LABELS = { system: '系统提示', user: '用户输入', assistant: '助手回复' }
+function compositionRows(item) {
+  const byRole = item.context?.by_role || {}
+  const entries = Object.entries(byRole).map(([role, info]) => ({
+    role,
+    label: ROLE_LABELS[role] || role,
+    messages: info.messages || 0,
+    tokens: info.tokens || 0,
+    imageParts: info.image_parts || 0,
+  }))
+  const total = entries.reduce((sum, e) => sum + e.tokens, 0)
+  return entries
+    .map((e) => ({ ...e, percent: total ? Math.round((e.tokens / total) * 1000) / 10 : 0 }))
+    .sort((a, b) => b.tokens - a.tokens)
+}
+
 const attemptStatusLabel = (status) =>
   ({ calling: '调用中', success: '成功', error: '失败', skipped: '跳过' })[status] || status || '—'
 const attemptStatusClass = (status) =>
@@ -407,6 +424,14 @@ const attemptReasonLabel = (kind) => attemptReasonLabels[kind] || kind || '—'
                         （{{ attemptReasonLabel(attempt.error_kind) }}）
                       </span>
                       <span v-if="attempt.total_tokens" class="muted">Token：输入 {{ formatNumber(attempt.prompt_tokens) }} · 输出 {{ formatNumber(attempt.completion_tokens) }} · 总计 {{ formatNumber(attempt.total_tokens) }}</span>
+                    </div>
+                    <div v-if="compositionRows(item).length" class="context-composition">
+                      <div class="context-title">上下文构成（按角色，共 {{ formatNumber(item.context?.total_tokens || 0) }} tokens，仅统计不含原文）</div>
+                      <div v-for="row in compositionRows(item)" :key="row.role" class="context-row">
+                        <span class="context-role">{{ row.label }}</span>
+                        <span class="context-bar"><span class="context-bar-fill" :style="{ width: row.percent + '%' }"></span></span>
+                        <span class="muted">{{ row.percent }}% · {{ formatNumber(row.tokens) }} tokens · {{ row.messages }} 条<span v-if="row.imageParts"> · {{ row.imageParts }} 图</span></span>
+                      </div>
                     </div>
                   </div>
                 </template>

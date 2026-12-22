@@ -201,6 +201,17 @@ def _migrate_p0_columns(cursor) -> None:
     )
 
 
+def _migrate_context_column(cursor) -> None:
+    """兼容旧库：usage_logs 新增上下文构成列（幂等，只存数字不存原文）。"""
+    _ensure_column(
+        cursor,
+        "usage_logs",
+        "context_json",
+        "ALTER TABLE usage_logs ADD COLUMN context_json TEXT NULL "
+        "COMMENT '上下文构成（JSON：按角色 token/条数/图片分段数，不含原文）' AFTER attempts_json",
+    )
+
+
 def _migrate_router_state(cursor) -> None:
     """兼容旧库：聊天与生图成功缓存分开持久化（幂等）。"""
     _ensure_column(
@@ -241,6 +252,7 @@ def init_db(config: DatabaseConfig | None = None) -> None:
             _migrate_provider_billing_type(cursor)
             _migrate_p0_columns(cursor)
             _migrate_router_state(cursor)
+            _migrate_context_column(cursor)
     finally:
         connection.close()
 

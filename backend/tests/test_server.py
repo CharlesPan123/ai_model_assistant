@@ -51,7 +51,7 @@ class HttpClient:
 @pytest.fixture()
 def server_env(mysql_config, mysql_conn):
     received: list[tuple[str, list[ChatMessage]]] = []
-    state = {"fail_all": False}
+    state = {"fail_all": False, "image_unsupported_all": False}
 
     class FakeProvider(Provider):
         def __init__(self, candidate: ModelCandidate) -> None:
@@ -94,7 +94,11 @@ def server_env(mysql_config, mysql_conn):
 
         def complete(self, messages: list[ChatMessage]) -> ChatResult:
             received.append((self.candidate.key, [dict(m) for m in messages]))
-            if state["fail_all"] or self.candidate.provider == "zhipu":
+            if (
+                state["fail_all"]
+                or state["image_unsupported_all"]
+                or self.candidate.provider == "zhipu"
+            ):
                 raise ProviderError("该模型不支持生图", status=404, kind="unsupported")
             return ChatResult(
                 content=f"![生成的图片](https://example.test/{self.candidate.model}.png)",
@@ -415,6 +419,45 @@ def test_image_intent_discovers_capability_and_fails_over(server_env, mysql_conn
     assert [key for key, _ in received] == ["groq:llama-free"]
 
 
+def test_multimodal_message_routes_to_chat_with_image_preserved(server_env) -> None:
+    """图文消息走视觉聊天（非生图），image_url 分段原样到达厂商，不被静默删除。"""
+    base_url, _, received = server_env
+    admin = HttpClient(base_url)
+    admin.request("POST", "/api/auth/register", {"username": "alice", "password": "secret123"})
+    configure_provider(admin, "groq", {"api_key": "k2", "models": "vision-model"})
+
+    status, _, key_payload = admin.request("POST", "/api/keys", {"name": "vision"})
+    assert status == 201
+    headers = {"Authorization": f"Bearer {key_payload['key']}"}
+
+    image_part = {"type": "image_url", "image_url": {"url": "https://example.test/cat.png"}}
+    status, _, payload = admin.request(
+        "POST",
+        "/v1/chat/completions",
+        {
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "画一只猫"},
+                        image_part,
+                    ],
+                }
+            ]
+        },
+        headers,
+    )
+    assert status == 200
+    assert payload["provider"] == "groq"
+    # 走的是聊天 provider（echo），不是生图 provider
+    assert "echo[" in payload["choices"][0]["message"]["content"]
+    # 图片分段完整到达上游，未被删除
+    assert received[0][1][-1]["content"] == [
+        {"type": "text", "text": "画一只猫"},
+        image_part,
+    ]
+
+
 def test_image_intent_all_models_unavailable_returns_503(server_env) -> None:
     base_url, state, _ = server_env
     admin = HttpClient(base_url)
@@ -433,20 +476,53 @@ def test_image_intent_all_models_unavailable_returns_503(server_env) -> None:
     )
     assert status == 503
     assert payload["error"]["code"] == "all_models_exhausted"
-    # 失败尝试随错误体返回，便于客户端定位是哪个模型不支持生图
+    # 生图不支持 → 回退聊天 → 聊天也失败；完整明细保留两个阶段，便于客户端定位
     assert [(a["model"], a["status"], a["error_kind"]) for a in payload["attempts"]] == [
-        ("llama-free", "error", "image_unsupported")
+        ("llama-free", "error", "image_unsupported"),
+        ("llama-free", "error", "quota"),
     ]
     status, _, stats = admin.request("GET", "/api/stats")
     latest = stats["recent"][0]
     attempts = latest["attempts"]
     assert [(a["model"], a["status"], a["error_kind"]) for a in attempts] == [
-        ("llama-free", "error", "image_unsupported")
+        ("llama-free", "error", "image_unsupported"),
+        ("llama-free", "error", "quota"),
     ]
     # 失败请求同样写上最后尝试的厂商 / 模型，便于看出尝试过哪些模型
     assert latest["provider"] == "groq"
     assert latest["provider_name"] == "Groq"
     assert latest["model"] == "llama-free"
+
+
+def test_image_unsupported_falls_back_to_chat(server_env, mysql_conn) -> None:
+    """所有模型都"不支持生图"时回退按聊天处理，不返回 503（意图误判兜底）。"""
+    base_url, state, received = server_env
+    admin = HttpClient(base_url)
+    admin.request("POST", "/api/auth/register", {"username": "alice", "password": "secret123"})
+    configure_provider(admin, "groq", {"api_key": "k1", "models": "chat-model"})
+    state["image_unsupported_all"] = True
+    status, _, key_payload = admin.request("POST", "/api/keys", {"name": "fallback"})
+    assert status == 201
+    headers = {"Authorization": f"Bearer {key_payload['key']}"}
+
+    status, _, payload = admin.request(
+        "POST",
+        "/v1/chat/completions",
+        {"messages": [{"role": "user", "content": "画一只猫"}]},
+        headers,
+    )
+    assert status == 200
+    # 回退后走聊天 provider（echo），不是生图 provider
+    assert "echo[" in payload["choices"][0]["message"]["content"]
+    # 先尝试生图失败，再回退聊天成功，两次尝试都记录在下游
+    assert [key for key, _ in received] == ["groq:chat-model", "groq:chat-model"]
+
+    status, _, stats = admin.request("GET", "/api/stats")
+    attempts = stats["recent"][0]["attempts"]
+    assert [(a["model"], a["status"], a["error_kind"]) for a in attempts] == [
+        ("chat-model", "error", "image_unsupported"),
+        ("chat-model", "success", ""),
+    ]
 
 
 def test_stats_recent_records_pagination(server_env, mysql_conn) -> None:
@@ -1027,3 +1103,35 @@ def test_streaming_chat_sse_failover_and_logging(server_env) -> None:
     latest = stats["recent"][0]
     assert latest["status"] == "failed" and latest["stream"] is True
     assert all(a["status"] == "error" for a in latest["attempts"])
+
+
+def test_context_composition_persisted_without_original_text(server_env) -> None:
+    """用量统计返回上下文构成（按角色的 token 统计），不保存提示词原文。"""
+    base_url, _, _ = server_env
+    admin = HttpClient(base_url)
+    admin.request("POST", "/api/auth/register", {"username": "alice", "password": "secret123"})
+    configure_provider(admin, "groq", {"api_key": "k2", "models": "chat-model"})
+    status, _, key_payload = admin.request("POST", "/api/keys", {"name": "ctx"})
+    assert status == 201
+    headers = {"Authorization": f"Bearer {key_payload['key']}"}
+
+    secret = "绝密提示词XYZ"
+    status, _, payload = admin.request(
+        "POST",
+        "/v1/chat/completions",
+        {
+            "messages": [
+                {"role": "system", "content": "你是助手"},
+                {"role": "user", "content": secret},
+            ]
+        },
+        headers,
+    )
+    assert status == 200
+    status, _, stats = admin.request("GET", "/api/stats")
+    assert status == 200
+    context = stats["recent"][0]["context"]
+    assert set(context["by_role"]) == {"system", "user"}
+    assert context["total_tokens"] > 0
+    # 关键：原文不出现在持久化的上下文构成里
+    assert secret not in repr(context)

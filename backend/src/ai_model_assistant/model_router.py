@@ -15,6 +15,7 @@ from .candidate_health import HealthStore
 from .context_window import (
     DEFAULT_SAFETY_FACTOR,
     ModelCatalog,
+    estimate_messages_tokens,
     estimate_required_tokens,
 )
 from .error_policy import (
@@ -26,7 +27,7 @@ from .error_policy import (
 from .lanes import LanePool
 from .providers.base import ChatMessage, Provider, ProviderError
 from .providers.openai_compat import OpenAICompatibleProvider
-from .providers.registry import ModelCandidate, billing_type_label
+from .providers.registry import BILLING_ORDER, ModelCandidate, billing_type_label
 from .stream_relay import (
     ClientDisconnected,
     StreamRelay,
@@ -72,6 +73,56 @@ def router_signature(candidates: list[ModelCandidate]) -> tuple:
         )
         for candidate in ordered
     )
+
+
+def apply_routing_strategy(
+    candidates: list[ModelCandidate], strategy: str | None
+) -> list[ModelCandidate]:
+    """按档位内策略给候选排序；计费档位永远是被排序的第一关键字，策略不越档。
+
+    - ``order``（默认 / 未知值）：原样返回，保持 registry 的 billing → priority → 内置顺序，
+      保证现有行为逐字节不变；
+    - ``pace``：同一计费档位内，免费截止时间更早的候选优先（避免免费额度过期浪费），
+      无截止时间的排在该档位最后；档位间不交叉。
+
+    采用稳定排序，free_until 相同的候选保持传入顺序（即原 priority 顺序）。
+    """
+    ordered = list(candidates)
+    if str(strategy or "order").strip().lower() != "pace":
+        return ordered
+    # 第一关键字始终是 billing_rank（免费→积分→付费），pace 只在档位内调整。
+    # 档位内：有 free_until 的按时间升序在前，无期限的排后；其余保持原顺序。
+    return sorted(
+        ordered,
+        key=lambda c: (
+            c.billing_rank,
+            c.free_until is None,
+            c.free_until if c.free_until is not None else 0.0,
+        ),
+    )
+
+
+def apply_long_context_limit(
+    candidates: list[ModelCandidate],
+    required_tokens: int,
+    threshold: int,
+    max_tier: str,
+) -> list[ModelCandidate]:
+    """长对话档位上限：required_tokens 达到阈值时，只保留计费档位不高于 max_tier 的候选。
+
+    - threshold <= 0：功能关闭，原样返回（默认，行为不变）；
+    - max_tier 非法：原样返回；
+    - 若上限档位内没有任何候选：保留原列表，避免请求必然 503（容错优先）。
+
+    用于"长对话只用免费/便宜模型，不用付费大模型"的可选场景；默认关闭。
+    """
+    if threshold <= 0 or required_tokens < threshold:
+        return list(candidates)
+    cap = BILLING_ORDER.get(str(max_tier or "").strip().lower())
+    if cap is None:
+        return list(candidates)
+    limited = [c for c in candidates if c.billing_rank <= cap]
+    return limited or list(candidates)
 
 
 def count_failovers(attempts: list[dict]) -> int:
@@ -176,12 +227,26 @@ class ModelRouter:
         request_timeout: float = 60.0,
         stream_total_timeout: float = 600.0,
         context_safety_factor: float = DEFAULT_SAFETY_FACTOR,
+        strategy: str | None = None,
+        session_sticky: bool = True,
+        long_context_tokens: int = 0,
+        long_context_max_tier: str = "paid",
     ) -> None:
         # 严格遵守计费类型顺序：免费 → 积分 → 付费；同类型内保持传入顺序（由 registry 按优先级排序）。
         # 生图能力由厂商在调用时决定，所有已配置模型都是候选，不再区分 chat / image 两类。
-        self._candidates = sorted(
-            candidates,
-            key=lambda candidate: candidate.billing_rank,
+        # strategy 仅在档位内调整顺序（默认 order 不变；pace 让快到期的免费额度优先用掉）。
+        self.strategy = str(strategy or "order").strip().lower()
+        # 会话保持：默认复用上次成功缓存（等价 magpie 的 session）；关闭后每次从头路由（off）。
+        self.session_sticky = bool(session_sticky)
+        # 长对话档位上限：默认关闭（long_context_tokens=0）；开启后长对话只用 <= max_tier 的候选。
+        try:
+            self.long_context_tokens = max(0, int(long_context_tokens))
+        except (TypeError, ValueError):
+            self.long_context_tokens = 0
+        self.long_context_max_tier = str(long_context_max_tier or "paid").strip().lower()
+        self._candidates = apply_routing_strategy(
+            sorted(candidates, key=lambda candidate: candidate.billing_rank),
+            self.strategy,
         )
         # 保存当前候选手册指纹，供上层在每次请求前校验数据库配置是否已变化
         self.signature = router_signature(candidates)
@@ -275,7 +340,12 @@ class ModelRouter:
             self._preferred_key = key
 
     def _ordered_with_preferred(self, preferred: str | None) -> list[ModelCandidate]:
-        """优先返回缓存中历史成功的候选，其余保持原有「免费 → 积分 → 付费」顺序。"""
+        """优先返回缓存中历史成功的候选，其余保持原有「免费 → 积分 → 付费」顺序。
+
+        会话保持关闭（session_sticky=False）时忽略缓存，每次都按档位策略从头路由。
+        """
+        if not self.session_sticky:
+            return list(self._candidates)
         if not preferred:
             return list(self._candidates)
         preferred_candidates: list[ModelCandidate] = []
@@ -463,10 +533,22 @@ class ModelRouter:
         但使用独立的成功缓存与健康键，不影响聊天的冷却与成功缓存。
         """
         preferred_key = self.preferred_key if preferred is _UNSET else preferred
+        if not self.session_sticky:
+            # 会话保持关闭：既不复用缓存，也不把它标记为 cache_hit
+            preferred_key = None
         key_for = health_key or (lambda candidate: candidate.key)
         clear = clear_preferred or self._clear_preferred
         if ordered is None:
             ordered = self._ordered_with_preferred(preferred_key)
+        # 长对话档位上限：仅聊天路由（check_context=True）且启用时生效。
+        # 请求 token 达到阈值后，只保留 <= max_tier 的候选，避免长对话落到付费大模型。
+        if check_context and self.long_context_tokens > 0:
+            required = estimate_messages_tokens(messages) + int(
+                options.get("max_tokens") or options.get("max_completion_tokens") or 0
+            )
+            ordered = apply_long_context_limit(
+                ordered, required, self.long_context_tokens, self.long_context_max_tier
+            )
         steps: list[dict] = []
         resting: list[tuple[int, ModelCandidate, bool, float]] = []
 
@@ -1489,4 +1571,12 @@ def build_router(candidates: list[ModelCandidate], env: Mapping[str, str] | None
         request_timeout=_env_float(source, "AI_CHAT_TIMEOUT_SECONDS", 60.0),
         stream_total_timeout=_env_float(source, "AI_STREAM_TOTAL_TIMEOUT_SECONDS", 600.0),
         context_safety_factor=safety,
+        # 档位内路由策略：默认 order（行为不变）；设为 pace 时优先用掉快到期的免费额度。
+        strategy=source.get("AI_ROUTING_STRATEGY", "order"),
+        # 会话保持：默认 on（复用上次成功缓存）；设为 off/0/false 时每次从头路由。
+        session_sticky=str(source.get("AI_SESSION_STICKY", "on")).strip().lower()
+        not in ("off", "0", "false", "no"),
+        # 长对话档位上限：默认关闭。设置阈值（如 50000）后，超过它的请求只用指定档位以内模型。
+        long_context_tokens=source.get("AI_LONG_CONTEXT_TOKENS", "0"),
+        long_context_max_tier=source.get("AI_LONG_CONTEXT_MAX_TIER", "paid"),
     )

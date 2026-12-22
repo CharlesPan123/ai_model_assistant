@@ -61,7 +61,7 @@ from .api_keys import ApiKeyError
 from .auth import AuthError
 from .candidate_health import HealthStore
 from .config import DatabaseConfig, load_dotenv
-from .context_window import ModelCatalog
+from .context_window import ModelCatalog, analyze_context_composition
 from .lanes import LanePool
 from .model_router import (
     AllModelsExhaustedError,
@@ -573,6 +573,15 @@ def _query_int(
 
 
 def normalize_messages(raw: object) -> tuple[list[dict] | None, str | None]:
+    """规范化 messages：透传多模态图片分段，纯文本分段数组仍拼接为字符串。
+
+    兼容策略：
+    - content 为字符串：原样保留；
+    - content 为分段数组：
+      * 只含 text 分段 → 仍拼接为字符串（旧行为不变）；
+      * 含 image_url 分段 → 保留整个数组原样透传给支持视觉的上游厂商；
+      * 出现未知分段类型 → 明确报错，不静默吞掉内容。
+    """
     if not isinstance(raw, list) or not raw:
         return None, "messages 必须是非空数组"
     cleaned: list[dict] = []
@@ -584,15 +593,42 @@ def normalize_messages(raw: object) -> tuple[list[dict] | None, str | None]:
             return None, f"第 {index + 1} 条消息的 role 无效（仅支持 system/user/assistant）"
         content = item.get("content")
         if isinstance(content, list):
-            parts: list[str] = []
+            text_parts: list[str] = []
+            has_image = False
             for part in content:
-                if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str):
-                    parts.append(part["text"])
-            content = "\n".join(parts)
-        if not isinstance(content, str):
-            return None, f"第 {index + 1} 条消息的 content 必须是字符串或文本分段数组"
+                if not isinstance(part, dict):
+                    return None, f"第 {index + 1} 条消息的 content 分段必须是对象"
+                part_type = part.get("type")
+                if part_type in ("text", "input_text", "output_text") and isinstance(part.get("text"), str):
+                    text_parts.append(part["text"])
+                elif part_type in ("image_url", "input_image"):
+                    url_obj = part.get("image_url")
+                    url = url_obj.get("url") if isinstance(url_obj, dict) else None
+                    if not isinstance(url, str) or not url:
+                        return None, f"第 {index + 1} 条消息的 image_url 分段缺少有效 url"
+                    has_image = True
+                else:
+                    return None, f"第 {index + 1} 条消息的 content 分段类型不支持：{part_type}"
+            # 含图片时保留整个分段数组原样透传（上游不支持视觉时由路由层切换）；
+            # 纯文本分段仍拼接为字符串，保持旧行为。
+            if not has_image:
+                content = "\n".join(text_parts)
+        if not isinstance(content, str) and not isinstance(content, list):
+            return None, f"第 {index + 1} 条消息的 content 必须是字符串或分段数组"
         cleaned.append({"role": role, "content": content})
     return cleaned, None
+
+
+def _image_failures_all_unsupported(attempts: list[dict]) -> bool:
+    """判断生图失败是否全部因"模型不支持生图"——这是意图误判的信号，可回退聊天。
+
+    额度用尽 / 鉴权失败 / 网络故障属于真实可用性问题，回退聊天只会重复失败，
+    因此不触发回退，仍按 503 返回并保持原有错误信息。
+    """
+    errors = [a for a in attempts if a.get("status") == "error"]
+    return bool(errors) and all(
+        a.get("error_kind") in ("image_unsupported", "unsupported") for a in errors
+    )
 
 
 def make_handler(app: AppContext) -> type[BaseHTTPRequestHandler]:
@@ -1250,6 +1286,7 @@ def make_handler(app: AppContext) -> type[BaseHTTPRequestHandler]:
             log_id: int | None = None
             stream = False
             include_usage = False
+            messages: list = []  # 请求体解析后填入，供上下文构成统计使用
 
             def log_call(
                 *,
@@ -1267,6 +1304,8 @@ def make_handler(app: AppContext) -> type[BaseHTTPRequestHandler]:
                 first_token_ms: int = 0,
             ) -> None:
                 """每一次进入本接口的请求都留痕（成功/失败一致记录）。"""
+                # 上下文构成只存按角色的 token/条数统计，不保存任何提示词原文。
+                context = analyze_context_composition(messages)
                 duration_ms = max(0, int(round((time.perf_counter() - started) * 1000)))
                 ok = _finish_usage_log(
                     conn,
@@ -1287,6 +1326,7 @@ def make_handler(app: AppContext) -> type[BaseHTTPRequestHandler]:
                     error=error,
                     stream=stream,
                     first_token_ms=first_token_ms,
+                    context=context,
                 )
                 print(
                     f"[usage] chat done log_id={log_id} status={status} "
@@ -1425,13 +1465,37 @@ def make_handler(app: AppContext) -> type[BaseHTTPRequestHandler]:
             try:
                 if is_image:
                     # 图片请求不支持流式，仍返回普通 JSON（与旧行为一致）
-                    result = router.route_image(
-                        messages,
-                        options=options,
-                        on_attempt_start=on_attempt_start,
-                        on_attempt_finish=on_attempt_finish,
-                        on_attempt_skip=on_attempt_skip,
-                    )
+                    try:
+                        result = router.route_image(
+                            messages,
+                            options=options,
+                            on_attempt_start=on_attempt_start,
+                            on_attempt_finish=on_attempt_finish,
+                            on_attempt_skip=on_attempt_skip,
+                        )
+                    except AllModelsExhaustedError as image_exc:
+                        # 意图误判兜底：所有模型都"不支持生图"时，把同一条消息按聊天重试。
+                        # 额度/鉴权/网络等真实故障不回退，仍按下方 503 处理。
+                        if not _image_failures_all_unsupported(image_exc.attempts):
+                            raise
+                        is_image = False  # 缓存同步与日志都改走聊天分支
+                        image_attempts = image_exc.attempts
+                        try:
+                            result = router.route(
+                                messages,
+                                options=options,
+                                on_attempt_start=on_attempt_start,
+                                on_attempt_finish=on_attempt_finish,
+                                on_attempt_skip=on_attempt_skip,
+                            )
+                        except (AllModelsExhaustedError, RequestRejectedError) as chat_exc:
+                            # 聊天也失败：保留"先生图失败→再聊天失败"完整明细再向上抛
+                            chat_exc.attempts = image_attempts + chat_exc.attempts
+                            chat_exc.failover_count = count_failovers(chat_exc.attempts)
+                            raise
+                        # 把生图失败尝试并入最终明细，路由标签页能看到"先生图失败→改聊天成功"全过程
+                        result.attempts = image_attempts + result.attempts
+                        result.failover_count = count_failovers(result.attempts)
                 elif relay is not None:
                     result = router.route_stream(
                         messages,
