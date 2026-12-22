@@ -320,13 +320,16 @@ const callStatusClass = (status) =>
                       <code class="muted-code">{{ attempt.model || '—' }}</code>
                       <span class="muted">{{ attempt.status === 'calling' ? '调用中' : formatDuration(attempt.duration_ms) }}</span>
                       <span v-if="attempt.error_kind" class="muted" :title="attempt.error || ''">（{{ attempt.error_kind }}）</span>
-                      <span v-if="attempt.total_tokens" class="muted">{{ formatNumber(attempt.total_tokens) }} Token</span>
+                      <span v-if="attempt.total_tokens" class="muted">Token：输入 {{ formatNumber(attempt.prompt_tokens) }} · 输出 {{ formatNumber(attempt.completion_tokens) }} · 总计 {{ formatNumber(attempt.total_tokens) }}</span>
                     </div>
                   </div>
                 </template>
                 <span v-else class="muted">无逐次明细</span>
               </td>
-              <td>{{ formatNumber(item.total_tokens) }}</td>
+              <td>
+                {{ formatNumber(item.total_tokens) }}
+                <div class="muted">输入 {{ formatNumber(item.prompt_tokens) }} · 输出 {{ formatNumber(item.completion_tokens) }}</div>
+              </td>
               <td class="error-cell" :title="item.error || ''">{{ item.error || '—' }}</td>
             </tr>
           </tbody>

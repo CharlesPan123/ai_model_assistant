@@ -79,8 +79,12 @@ class OpenAICompatibleProvider(Provider):
         self.extra_headers = dict(extra_headers or {})
 
     def complete(self, messages: list[ChatMessage]) -> ChatResult:
+        return self.complete_with_options(messages, {})
+
+    def complete_with_options(self, messages: list[ChatMessage], options: dict) -> ChatResult:
         url = f"{self.base_url}/chat/completions"
         payload = {"model": self.model, "messages": messages, "stream": False}
+        payload.update({k: options[k] for k in ("max_tokens", "max_completion_tokens") if k in options})
         headers = {"Content-Type": "application/json", **self.extra_headers}
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"

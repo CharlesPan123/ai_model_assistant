@@ -292,6 +292,7 @@ class ModelCandidate:
     free_until: float | None = None
     priority: int = 100
     billing_type: str = BILLING_FREE
+    capability: str = "chat"
 
     @property
     def key(self) -> str:
@@ -602,6 +603,8 @@ def parse_model_specs(
         else:
             model = text
             until = provider_free_until
+        if model == "image:":
+            raise ValueError("生图模型名不能为空")
         if model:
             specs.append((model, until, billing_override))
     return specs
@@ -651,6 +654,11 @@ def build_candidates_from_configs(configs: Mapping[str, Mapping[str, object]]) -
         except (TypeError, ValueError):
             priority = definition.default_priority
         for model, free_until, billing_override in specs:
+            capability = "image" if model.startswith("image:") else "chat"
+            if capability == "image":
+                model = model[len("image:"):].strip()
+                if not model:
+                    continue
             candidates.append(
                 ModelCandidate(
                     provider=definition.id,
@@ -661,6 +669,7 @@ def build_candidates_from_configs(configs: Mapping[str, Mapping[str, object]]) -
                     free_until=free_until,
                     priority=priority,
                     billing_type=billing_override or provider_billing,
+                    capability=capability,
                 )
             )
     candidates.sort(key=sort_key)

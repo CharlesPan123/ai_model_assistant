@@ -69,6 +69,7 @@ from .model_router import (
 )
 from .claim_store import ClaimStoreError
 from .provider_configs import ProviderConfigError
+from .providers.image import image_prompt
 from .providers.registry import (
     PROVIDER_DEFS,
     PROVIDER_NAMES,
@@ -1219,6 +1220,20 @@ def make_handler(app: AppContext) -> type[BaseHTTPRequestHandler]:
                 )
                 return
 
+            options = {}
+            for name in ("max_tokens", "max_completion_tokens"):
+                value = data.get(name)
+                if value is not None:
+                    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                        log_call(status="failed", error=f"{name} 必须是正整数")
+                        self._send_openai_error(HTTPStatus.BAD_REQUEST, f"{name} 必须是正整数", "invalid_request_error", "invalid_parameter")
+                        return
+                    options[name] = value
+            if len(options) > 1:
+                log_call(status="failed", error="不能同时指定 max_tokens 和 max_completion_tokens")
+                self._send_openai_error(HTTPStatus.BAD_REQUEST, "不能同时指定 max_tokens 和 max_completion_tokens", "invalid_request_error", "invalid_parameter")
+                return
+
             def on_attempt_start(candidate: ModelCandidate, cache_hit: bool) -> object:
                 return _start_attempt_log(
                     conn,
@@ -1254,8 +1269,10 @@ def make_handler(app: AppContext) -> type[BaseHTTPRequestHandler]:
                 )
 
             try:
-                result = router.route(
+                route = router.route_image if image_prompt(messages) else router.route
+                result = route(
                     messages,
+                    options=options,
                     on_attempt_start=on_attempt_start,
                     on_attempt_finish=on_attempt_finish,
                     on_attempt_skip=on_attempt_skip,

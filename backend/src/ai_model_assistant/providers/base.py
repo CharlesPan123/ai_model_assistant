@@ -54,6 +54,10 @@ class Provider(ABC):
         """发送完整对话历史，返回助手本轮回复及用量信息。"""
         raise NotImplementedError
 
+    def complete_with_options(self, messages: list[ChatMessage], options: dict) -> ChatResult:
+        """默认保持旧提供方兼容；支持选项的提供方可覆盖。"""
+        return self.complete(messages)
+
     def chat(self, messages: list[ChatMessage]) -> str:
         """兼容旧接口：只返回回复文本。"""
         return self.complete(messages).content

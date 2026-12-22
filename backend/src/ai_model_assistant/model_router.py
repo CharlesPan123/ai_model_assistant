@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Callable, Mapping
 
 from .providers.base import ChatMessage, Provider, ProviderError
@@ -27,6 +27,7 @@ def router_signature(candidates: list[ModelCandidate]) -> tuple:
             candidate.free_until,
             candidate.priority,
             candidate.billing_type,
+            candidate.capability,
         )
         for candidate in ordered
     )
@@ -90,9 +91,10 @@ class ModelRouter:
         request_timeout: float = 60.0,
     ) -> None:
         # 严格遵守计费类型顺序：免费 → 积分 → 付费；同类型内保持传入顺序（由 registry 按优先级排序）
-        self._candidates = sorted(candidates, key=lambda candidate: candidate.billing_rank)
+        self._image_candidates = [c for c in candidates if c.capability == "image"]
+        self._candidates = sorted((c for c in candidates if c.capability == "chat"), key=lambda candidate: candidate.billing_rank)
         # 保存当前候选手册指纹，供上层在每次请求前校验数据库配置是否已变化
-        self.signature = router_signature(self._candidates)
+        self.signature = router_signature(candidates)
         self.request_timeout = request_timeout
         self._factory = provider_factory or self._default_factory
         self._clock = clock
@@ -207,6 +209,7 @@ class ModelRouter:
         self,
         messages: list[ChatMessage],
         *,
+        options: dict | None = None,
         on_attempt_start: Callable[[ModelCandidate, bool], object] | None = None,
         on_attempt_finish: Callable[[object, ModelCandidate, dict], None] | None = None,
         on_attempt_skip: Callable[[ModelCandidate, bool, dict], None] | None = None,
@@ -235,7 +238,7 @@ class ModelRouter:
             started = self._monotonic()
             try:
                 provider = self._factory(candidate)
-                result = provider.complete(messages)
+                result = provider.complete_with_options(messages, options or {})
             except ProviderError as exc:
                 duration_ms = max(0, int(round((self._monotonic() - started) * 1000)))
                 kind = exc.kind or "unknown"
@@ -297,6 +300,23 @@ class ModelRouter:
             "所有已接入的模型（免费 / 积分 / 付费）当前均不可用、额度已耗尽或免费期已过，请稍后重试或检查你自己的模型渠道配置",
             attempts,
         )
+
+    def route_image(self, messages, **hooks) -> RouteResult:
+        from .providers.image import ImageProvider
+
+        router = ModelRouter(
+            [replace(c, capability="chat") for c in self._image_candidates],
+            provider_factory=lambda c: ImageProvider(base_url=c.base_url, api_key=c.api_key, model=c.model, timeout=self.request_timeout),
+            clock=self._clock,
+            monotonic=self._monotonic,
+            request_timeout=self.request_timeout,
+        )
+        if not self._image_candidates:
+            raise AllModelsExhaustedError("尚未配置生图模型，请在模型列表中使用 image:模型名 标记", [])
+        try:
+            return router.route(messages, **hooks)
+        except AllModelsExhaustedError as exc:
+            raise AllModelsExhaustedError("所有已配置的生图模型均不可用，请检查渠道配置和调用记录", exc.attempts) from exc
 
     # ---------- 查询 ----------
 
