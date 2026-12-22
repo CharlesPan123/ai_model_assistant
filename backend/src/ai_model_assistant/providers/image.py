@@ -7,8 +7,14 @@ import urllib.error
 import urllib.request
 from urllib.parse import urlsplit
 
+from ..error_policy import (
+    ErrorPolicy,
+    classify_error_payload,
+    classify_http_error,
+    parse_retry_after,
+    policy_for_kind,
+)
 from .base import ChatResult, Provider, ProviderError
-from .openai_compat import classify_http_error
 
 # Keep this conservative: discussion of prompts is not a request to generate an image.
 # 排除「流程图 / 图片描述 / 封面文案」这类文本或图表请求，避免误走生图接口。
@@ -50,6 +56,34 @@ def image_prompt(messages: list[dict]) -> str | None:
     return text if text and not _EXCLUDE.search(text) and _INTENT.search(text) else None
 
 
+def _image_http_policy(
+    status: int, body: str, retry_after: float | None = None
+) -> ErrorPolicy:
+    """把生图接口的 HTTP 错误映射为策略。
+
+    模型是否支持生图由厂商决定：除内容审核外的 4xx（400/404/405/415/422 等）一律视为
+    「该模型不支持或无法生图」（``unsupported``），交给路由层换下一个模型并记录生图冷却，
+    而不是当成用户请求错误直接拒掉。
+    """
+    policy = classify_http_error(status, body, retry_after=retry_after)
+    if policy.kind == "content_filter":
+        return policy
+    if (
+        policy.kind in ("invalid_request", "unknown", "context_overflow")
+        or status in (404, 405, 415, 501)
+    ):
+        return policy_for_kind("unsupported", message=policy.message)
+    return policy
+
+
+def _payload_policy(payload: object) -> ErrorPolicy:
+    """200 响应里携带 ``error`` 对象时的策略：除额度/鉴权/限流/内容审核外都按「不支持生图」处理。"""
+    policy = classify_error_payload(payload)
+    if policy.kind in ("quota", "auth", "rate_limit", "content_filter"):
+        return policy
+    return policy_for_kind("unsupported", message=policy.message)
+
+
 class ImageProvider(Provider):
     def __init__(self, *, base_url: str, api_key: str, model: str, timeout: float = 60):
         super().__init__(base_url=base_url, api_key=api_key, model=model)
@@ -67,20 +101,55 @@ class ImageProvider(Provider):
         )
         try:
             with urllib.request.urlopen(request, timeout=self.timeout) as response:
-                data = json.loads(response.read().decode("utf-8"))
+                raw = response.read().decode("utf-8", errors="replace")
         except urllib.error.HTTPError as exc:
-            policy = classify_http_error(exc.code, exc.read().decode("utf-8", errors="replace"))
-            raise ProviderError(policy.message, status=exc.code, kind=policy.kind) from exc
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
-            raise ProviderError("无法连接生图接口或请求超时", kind="network") from exc
-        except (ValueError, UnicodeError) as exc:
+            try:
+                body = exc.read().decode("utf-8", errors="replace")
+            except Exception:
+                body = ""
+            retry_after = None
+            if exc.headers is not None:
+                try:
+                    retry_after = parse_retry_after(exc.headers.get("Retry-After"))
+                except Exception:
+                    retry_after = None
+            policy = _image_http_policy(exc.code, body, retry_after)
+            raise ProviderError(
+                policy.message, status=exc.code, kind=policy.kind, retry_after=policy.retry_after
+            ) from exc
+        except TimeoutError as exc:
+            raise ProviderError("生图接口请求超时", kind="timeout") from exc
+        except urllib.error.URLError as exc:
+            if isinstance(getattr(exc, "reason", None), TimeoutError):
+                raise ProviderError("生图接口请求超时", kind="timeout") from exc
+            raise ProviderError("无法连接生图接口", kind="network") from exc
+        except OSError as exc:
+            raise ProviderError("无法连接生图接口", kind="network") from exc
+        except UnicodeError as exc:
             raise ProviderError("无法解析生图接口响应", kind="bad_response") from exc
         try:
+            data = json.loads(raw)
+        except ValueError as exc:
+            raise ProviderError("无法解析生图接口响应", kind="bad_response") from exc
+        if isinstance(data, dict) and data.get("error") and not data.get("data"):
+            policy = _payload_policy(data["error"])
+            raise ProviderError(
+                policy.message, kind=policy.kind, retry_after=policy.retry_after
+            )
+        try:
             url = data["data"][0].get("url")
-            if not isinstance(url, str) or urlsplit(url).scheme not in ("http", "https") or not urlsplit(url).netloc or any(c in url for c in "\r\n<> "):
-                raise ValueError("图片地址无效或服务只返回 Base64")
-            # Escape characters that would terminate a Markdown link.
-            url = url.replace("(", "%28").replace(")", "%29")
-            return ChatResult(content=f"图片已生成：\n\n![生成的图片]({url})", model=self.model)
-        except (KeyError, IndexError, TypeError, AttributeError, ValueError) as exc:
-            raise ProviderError("生图接口未返回可用的图片 URL；暂不支持仅返回 Base64 的服务", kind="bad_response") from exc
+        except (KeyError, IndexError, TypeError, AttributeError):
+            url = None
+        if (
+            not isinstance(url, str)
+            or urlsplit(url).scheme not in ("http", "https")
+            or not urlsplit(url).netloc
+            or any(c in url for c in "\r\n<> ")
+        ):
+            raise ProviderError(
+                "生图接口未返回可用的图片 URL；暂不支持仅返回 Base64 的服务",
+                kind="unsupported",
+            )
+        # Escape characters that would terminate a Markdown link.
+        url = url.replace("(", "%28").replace(")", "%29")
+        return ChatResult(content=f"图片已生成：\n\n![生成的图片]({url})", model=self.model)

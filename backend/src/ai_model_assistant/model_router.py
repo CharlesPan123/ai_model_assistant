@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import threading
 import time
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from typing import Callable, Iterator, Mapping
 
 from .candidate_health import HealthStore
@@ -44,6 +44,16 @@ ALL_EXHAUSTED_MESSAGE = (
     "所有已接入的模型（免费 / 积分 / 付费）当前均不可用、额度已耗尽或免费期已过，请稍后重试或检查你自己的模型渠道配置"
 )
 STREAM_ALL_EXHAUSTED_MESSAGE = "所有已接入的模型当前均不可用，请稍后重试"
+IMAGE_ALL_EXHAUSTED_MESSAGE = (
+    "所有已配置的模型均无法生成图片（模型是否支持生图由厂商决定，已自动逐个尝试），"
+    "请检查厂商配置或稍后重试"
+)
+_UNSET = object()
+
+
+def image_health_key(candidate: ModelCandidate) -> str:
+    """生图能力/冷却使用独立的健康键：模型不能生图不影响它继续用于聊天。"""
+    return f"{candidate.key}|image"
 
 
 def router_signature(candidates: list[ModelCandidate]) -> tuple:
@@ -59,7 +69,6 @@ def router_signature(candidates: list[ModelCandidate]) -> tuple:
             candidate.free_until,
             candidate.priority,
             candidate.billing_type,
-            candidate.capability,
         )
         for candidate in ordered
     )
@@ -161,16 +170,17 @@ class ModelRouter:
         candidates: list[ModelCandidate],
         *,
         provider_factory: Callable[[ModelCandidate], Provider] | None = None,
+        image_provider_factory: Callable[[ModelCandidate], Provider] | None = None,
         clock: Callable[[], float] = time.time,
         monotonic: Callable[[], float] = time.perf_counter,
         request_timeout: float = 60.0,
         stream_total_timeout: float = 600.0,
         context_safety_factor: float = DEFAULT_SAFETY_FACTOR,
     ) -> None:
-        # 严格遵守计费类型顺序：免费 → 积分 → 付费；同类型内保持传入顺序（由 registry 按优先级排序）
-        self._image_candidates = [c for c in candidates if c.capability == "image"]
+        # 严格遵守计费类型顺序：免费 → 积分 → 付费；同类型内保持传入顺序（由 registry 按优先级排序）。
+        # 生图能力由厂商在调用时决定，所有已配置模型都是候选，不再区分 chat / image 两类。
         self._candidates = sorted(
-            (c for c in candidates if c.capability == "chat"),
+            candidates,
             key=lambda candidate: candidate.billing_rank,
         )
         # 保存当前候选手册指纹，供上层在每次请求前校验数据库配置是否已变化
@@ -179,12 +189,15 @@ class ModelRouter:
         self.stream_total_timeout = max(0.0, float(stream_total_timeout))
         self.context_safety_factor = max(1.0, float(context_safety_factor))
         self._factory = provider_factory or self._default_factory
+        self._image_factory = image_provider_factory or self._default_image_factory
         self._clock = clock
         self._monotonic = monotonic
         self._lock = threading.Lock()
         self._state: dict[str, dict] = {}
         # 成功缓存：记录最近一次真正成功返回的厂商/模型，下次请求优先使用
         self._preferred_key: str | None = None
+        # 生图成功缓存：与聊天成功缓存分开，避免互相干扰
+        self._image_preferred_key: str | None = None
         # 运行时组件：默认全部为空 → 旧行为
         self._user_id: int | None = None
         self._health: HealthStore | None = None
@@ -193,6 +206,16 @@ class ModelRouter:
 
     def _default_factory(self, candidate: ModelCandidate) -> Provider:
         return OpenAICompatibleProvider(
+            base_url=candidate.base_url,
+            api_key=candidate.api_key,
+            model=candidate.model,
+            timeout=self.request_timeout,
+        )
+
+    def _default_image_factory(self, candidate: ModelCandidate) -> Provider:
+        from .providers.image import ImageProvider
+
+        return ImageProvider(
             base_url=candidate.base_url,
             api_key=candidate.api_key,
             model=candidate.model,
@@ -251,10 +274,8 @@ class ModelRouter:
         with self._lock:
             self._preferred_key = key
 
-    def _ordered_candidates(self) -> list[ModelCandidate]:
+    def _ordered_with_preferred(self, preferred: str | None) -> list[ModelCandidate]:
         """优先返回缓存中历史成功的候选，其余保持原有「免费 → 积分 → 付费」顺序。"""
-        with self._lock:
-            preferred = self._preferred_key
         if not preferred:
             return list(self._candidates)
         preferred_candidates: list[ModelCandidate] = []
@@ -265,6 +286,9 @@ class ModelRouter:
             else:
                 others.append(candidate)
         return preferred_candidates + others
+
+    def _ordered_candidates(self) -> list[ModelCandidate]:
+        return self._ordered_with_preferred(self.preferred_key)
 
     # ---------- 状态管理 ----------
 
@@ -285,6 +309,20 @@ class ModelRouter:
         """从成功缓存中移除当前命中的模型。"""
         with self._lock:
             self._preferred_key = None
+
+    @property
+    def image_preferred_key(self) -> str | None:
+        """当前缓存的「历史生图成功」候选 key（provider:model）。"""
+        with self._lock:
+            return self._image_preferred_key
+
+    def _set_image_preferred(self, key: str) -> None:
+        with self._lock:
+            self._image_preferred_key = key
+
+    def _clear_image_preferred(self) -> None:
+        with self._lock:
+            self._image_preferred_key = None
 
     def _mark_success(self, key: str, now: float) -> None:
         with self._lock:
@@ -316,6 +354,27 @@ class ModelRouter:
         if self._health is not None:
             self._health.record_success(None, user_id=self._uid(), key=candidate.key, now=now)
         self._mark_success(candidate.key, now)
+
+    def _record_image_failure(
+        self, candidate: ModelCandidate, policy: ErrorPolicy, error: str, now: float
+    ) -> float | None:
+        """生图失败只写入生图独立健康键，不影响该模型的聊天冷却与统计。"""
+        if self._health is None:
+            return None
+        return self._health.record_failure(
+            None,
+            user_id=self._uid(),
+            key=image_health_key(candidate),
+            policy=policy,
+            error=error,
+            now=now,
+        )
+
+    def _record_image_success(self, candidate: ModelCandidate, now: float) -> None:
+        if self._health is not None:
+            self._health.record_success(
+                None, user_id=self._uid(), key=image_health_key(candidate), now=now
+            )
 
     @staticmethod
     def _attempt(
@@ -357,7 +416,7 @@ class ModelRouter:
     # ---------- 候选计划 ----------
 
     def _meta_for(self, candidate: ModelCandidate):
-        if self._catalog is None or candidate.capability != "chat":
+        if self._catalog is None:
             return None
         return self._catalog.meta(candidate.provider, candidate.model)
 
@@ -382,18 +441,32 @@ class ModelRouter:
         messages: list[ChatMessage],
         options: dict,
         now: float,
+        *,
+        ordered: list[ModelCandidate] | None = None,
+        preferred: object = _UNSET,
+        check_context: bool = True,
+        health_key: Callable[[ModelCandidate], str] | None = None,
+        clear_preferred: Callable[[], None] | None = None,
+        skip_probe_reasons: tuple[str, ...] = (),
     ) -> list[dict]:
-        """构造本轮候选计划（免费期 → 冷却 → 上下文预检；ready → 至多一个 probe → 其余冷却跳过）。"""
-        preferred = self.preferred_key
-        ordered = self._ordered_candidates()
+        """构造本轮候选计划（免费期 → 冷却 → 上下文预检；ready → 至多一个 probe → 其余冷却跳过）。
+
+        ``preferred`` / ``health_key`` / ``clear_preferred`` 允许生图路由复用同一套计划逻辑，
+        但使用独立的成功缓存与健康键，不影响聊天的冷却与成功缓存。
+        """
+        preferred_key = self.preferred_key if preferred is _UNSET else preferred
+        key_for = health_key or (lambda candidate: candidate.key)
+        clear = clear_preferred or self._clear_preferred
+        if ordered is None:
+            ordered = self._ordered_with_preferred(preferred_key)
         steps: list[dict] = []
         resting: list[tuple[int, ModelCandidate, bool, float]] = []
 
         for index, candidate in enumerate(ordered):
-            cache_hit = preferred is not None and candidate.key == preferred
+            cache_hit = preferred_key is not None and candidate.key == preferred_key
             if candidate.free_until is not None and now >= candidate.free_until:
                 if cache_hit:
-                    self._clear_preferred()
+                    clear()
                 steps.append(
                     {
                         "candidate": candidate,
@@ -412,7 +485,7 @@ class ModelRouter:
                 continue
             rest_until = None
             if self._health is not None:
-                rest_until = self._health.rest_until(self._uid(), candidate.key, now=now)
+                rest_until = self._health.rest_until(self._uid(), key_for(candidate), now=now)
             if rest_until is not None:
                 resting.append((index, candidate, cache_hit, float(rest_until)))
                 continue
@@ -426,21 +499,35 @@ class ModelRouter:
             )
 
         if resting:
-            probe_index = min(range(len(resting)), key=lambda i: (resting[i][3], resting[i][0]))
-            _probe_index, probe_candidate, probe_cache_hit, _probe_until = resting[probe_index]
-            steps.append(
-                {
-                    "candidate": probe_candidate,
-                    "cache_hit": probe_cache_hit,
-                    "probe": True,
-                    "skip": None,
-                }
-            )
+            probe_index: int | None = None
+            if skip_probe_reasons and self._health is not None:
+                candidates_for_probe = []
+                for position, (_index, candidate, _cache_hit, rest_until) in enumerate(resting):
+                    state = self._health.describe(self._uid(), key_for(candidate))
+                    if state.rest_reason in skip_probe_reasons:
+                        continue
+                    candidates_for_probe.append((rest_until, _index, position))
+                if candidates_for_probe:
+                    probe_index = min(candidates_for_probe)[2]
+            else:
+                probe_index = min(
+                    range(len(resting)), key=lambda i: (resting[i][3], resting[i][0])
+                )
+            if probe_index is not None:
+                _probe_index, probe_candidate, probe_cache_hit, _probe_until = resting[probe_index]
+                steps.append(
+                    {
+                        "candidate": probe_candidate,
+                        "cache_hit": probe_cache_hit,
+                        "probe": True,
+                        "skip": None,
+                    }
+                )
             for position, (_index, candidate, cache_hit, rest_until) in enumerate(resting):
                 if position == probe_index:
                     continue
                 state = (
-                    self._health.describe(self._uid(), candidate.key)
+                    self._health.describe(self._uid(), key_for(candidate))
                     if self._health is not None
                     else None
                 )
@@ -466,21 +553,22 @@ class ModelRouter:
                     }
                 )
 
-        # 上下文预检：只检查真正准备调用的候选（ready / probe）
-        for step in steps:
-            if step["skip"] is not None:
-                continue
-            candidate = step["candidate"]
-            fit, needed, window = self._context_fit(messages, options, candidate)
-            if fit == "overflow":
-                step["skip"] = self._attempt(
-                    candidate,
-                    "skipped",
-                    "context_overflow",
-                    f"请求估算约 {needed} tokens，超过该模型窗口 {window}",
-                    0,
-                    step["cache_hit"],
-                )
+        if check_context:
+            # 上下文预检：只检查真正准备调用的候选（ready / probe）
+            for step in steps:
+                if step["skip"] is not None:
+                    continue
+                candidate = step["candidate"]
+                fit, needed, window = self._context_fit(messages, options, candidate)
+                if fit == "overflow":
+                    step["skip"] = self._attempt(
+                        candidate,
+                        "skipped",
+                        "context_overflow",
+                        f"请求估算约 {needed} tokens，超过该模型窗口 {window}",
+                        0,
+                        step["cache_hit"],
+                    )
         return steps
 
     def _acquire_lane(self, candidate: ModelCandidate):
@@ -1182,31 +1270,145 @@ class ModelRouter:
         relay.abort()
         raise AllModelsExhaustedError(ALL_EXHAUSTED_MESSAGE, attempts)
 
-    def route_image(self, messages, **hooks) -> RouteResult:
-        from .providers.image import ImageProvider
+    def route_image(
+        self,
+        messages,
+        *,
+        options: dict | None = None,
+        on_attempt_start: Callable[[ModelCandidate, bool], object] | None = None,
+        on_attempt_finish: Callable[[object, ModelCandidate, dict], None] | None = None,
+        on_attempt_skip: Callable[[ModelCandidate, bool, dict], None] | None = None,
+    ) -> RouteResult:
+        """生图路由：模型是否具备生图能力完全由厂商在调用时决定。
 
-        router = ModelRouter(
-            [replace(c, capability="chat") for c in self._image_candidates],
-            provider_factory=lambda c: ImageProvider(
-                base_url=c.base_url,
-                api_key=c.api_key,
-                model=c.model,
-                timeout=self.request_timeout,
-            ),
-            clock=self._clock,
-            monotonic=self._monotonic,
-            request_timeout=self.request_timeout,
+        - 按路由顺序对所有已配置模型调用 ``/images/generations``；
+        - 某模型生成失败（不支持生图 / 内容被拒 / 网络或额度异常等）一律切换到下一个模型；
+        - 不支持的模型记一条「生图冷却」（独立健康键，不影响该模型继续用于聊天）；
+        - 成功模型记入生图成功缓存，后续生图优先复用它。
+        """
+        attempts: list[dict] = []
+        now = self._clock()
+        if not self._candidates:
+            raise AllModelsExhaustedError(MISSING_CANDIDATES_MESSAGE, attempts)
+        opts = options or {}
+        preferred = self._image_preferred_key
+        steps = self._plan_steps(
+            messages,
+            opts,
+            now,
+            ordered=self._ordered_with_preferred(preferred),
+            preferred=preferred,
+            check_context=False,
+            health_key=image_health_key,
+            clear_preferred=self._clear_image_preferred,
+            skip_probe_reasons=("image_unsupported",),
         )
-        if not self._image_candidates:
-            raise AllModelsExhaustedError(
-                "尚未配置生图模型，请在模型列表中使用 image:模型名 标记", []
+
+        for step in steps:
+            candidate: ModelCandidate = step["candidate"]
+            cache_hit: bool = step["cache_hit"]
+            skip: dict | None = step["skip"]
+            if skip is not None:
+                if cache_hit:
+                    self._clear_image_preferred()
+                attempts.append(skip)
+                self._fire_hook(on_attempt_skip, candidate, cache_hit, skip)
+                continue
+
+            lane_cm, acquired = self._acquire_lane(candidate)
+            if not acquired:
+                waited = self._lanes.wait_seconds if self._lanes is not None else 0
+                limit = self._lanes.max_concurrency if self._lanes is not None else 0
+                attempt = self._attempt(
+                    candidate,
+                    "skipped",
+                    "busy",
+                    f"该模型并发已满（上限 {limit}，等待 {waited:g}s 超时）",
+                    0,
+                    cache_hit,
+                )
+                attempts.append(attempt)
+                self._fire_hook(on_attempt_skip, candidate, cache_hit, attempt)
+                continue
+
+            handle = None
+            started = self._monotonic()
+            try:
+                handle = self._fire_hook(on_attempt_start, candidate, cache_hit)
+                provider = self._image_factory(candidate)
+                result = provider.complete_with_options(messages, opts)
+            except ProviderError as exc:
+                duration_ms = max(0, int(round((self._monotonic() - started) * 1000)))
+                policy = classify_exception(exc)
+                if policy.kind == "unsupported":
+                    policy = policy_for_kind("image_unsupported", message=policy.message)
+                error_text = policy.message or sanitize_error_text(str(exc))
+                rest_until = self._record_image_failure(
+                    candidate, policy, error_text, self._clock()
+                )
+                if cache_hit:
+                    self._clear_image_preferred()
+                attempt = self._attempt(
+                    candidate,
+                    "error",
+                    policy.kind,
+                    error_text,
+                    duration_ms,
+                    cache_hit,
+                    rest_until=rest_until,
+                )
+                attempts.append(attempt)
+                self._fire_hook(on_attempt_finish, handle, candidate, attempt)
+                continue
+            except Exception as exc:
+                duration_ms = max(0, int(round((self._monotonic() - started) * 1000)))
+                policy = policy_for_kind("unknown", message=str(exc))
+                rest_until = self._record_image_failure(
+                    candidate, policy, policy.message, self._clock()
+                )
+                if cache_hit:
+                    self._clear_image_preferred()
+                attempt = self._attempt(
+                    candidate,
+                    "error",
+                    policy.kind,
+                    policy.message,
+                    duration_ms,
+                    cache_hit,
+                    rest_until=rest_until,
+                )
+                attempts.append(attempt)
+                self._fire_hook(on_attempt_finish, handle, candidate, attempt)
+                continue
+            finally:
+                self._release_lane(lane_cm)
+
+            duration_ms = max(0, int(round((self._monotonic() - started) * 1000)))
+            self._record_image_success(candidate, self._clock())
+            self._set_image_preferred(candidate.key)
+            prompt_tokens = int(result.prompt_tokens or 0)
+            completion_tokens = int(result.completion_tokens or 0)
+            total_tokens = int(result.total_tokens or 0)
+            attempt = self._attempt(candidate, "success", "", "", duration_ms, cache_hit)
+            attempt["prompt_tokens"] = prompt_tokens
+            attempt["completion_tokens"] = completion_tokens
+            attempt["total_tokens"] = total_tokens
+            attempts.append(attempt)
+            self._fire_hook(on_attempt_finish, handle, candidate, attempt)
+            return RouteResult(
+                content=result.content,
+                provider=candidate.provider,
+                provider_name=candidate.provider_name,
+                model=result.model or candidate.model,
+                finish_reason=result.finish_reason or "stop",
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                total_tokens=total_tokens,
+                attempts=attempts,
+                failover_count=count_failovers(attempts),
             )
-        try:
-            return router.route(messages, **hooks)
-        except AllModelsExhaustedError as exc:
-            raise AllModelsExhaustedError(
-                "所有已配置的生图模型均不可用，请检查渠道配置和调用记录", exc.attempts
-            ) from exc
+
+        raise AllModelsExhaustedError(IMAGE_ALL_EXHAUSTED_MESSAGE, attempts)
 
     # ---------- 查询 ----------
 
@@ -1254,10 +1456,6 @@ class ModelRouter:
             "total": len(items),
             "available": sum(1 for item in items if item["status"] == "available"),
         }
-
-    def has_image_candidates(self) -> bool:
-        """当前账户是否配置了任何 ``image:`` 生图候选。"""
-        return bool(self._image_candidates)
 
     def list_models(self) -> list[dict]:
         return [

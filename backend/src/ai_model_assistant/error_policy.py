@@ -40,6 +40,9 @@ REST_UNKNOWN_BASE = 15.0
 REST_UNKNOWN_CAP = 300.0
 REST_NOT_FOUND_BASE = 15.0
 REST_NOT_FOUND_CAP = 300.0
+# 模型不支持生图（由厂商在调用 /images/generations 时决定）：较长冷却，避免每次生图都重复试错
+REST_IMAGE_UNSUPPORTED_BASE = 3600.0
+REST_IMAGE_UNSUPPORTED_CAP = 86400.0
 
 MIN_RETRY_AFTER = 1.0
 MAX_RETRY_AFTER = 86400.0
@@ -165,6 +168,13 @@ _TABLE: dict[str, tuple[bool, float | None, float | None, int, str]] = {
     "invalid_request": (False, None, None, 400, "invalid_request"),
     "content_filter": (False, None, None, 400, "content_filter"),
     "unsupported": (True, None, None, 400, "unsupported"),
+    "image_unsupported": (
+        True,
+        REST_IMAGE_UNSUPPORTED_BASE,
+        REST_IMAGE_UNSUPPORTED_CAP,
+        400,
+        "image_unsupported",
+    ),
     "busy": (True, None, None, 429, "busy"),
     "cooldown": (True, None, None, 503, "cooldown"),
     "free_expired": (True, None, None, 503, "free_expired"),
@@ -185,6 +195,7 @@ DEFAULT_MESSAGES: dict[str, str] = {
     "invalid_request": "请求参数无效",
     "content_filter": "请求被内容安全策略拦截",
     "unsupported": "该渠道暂不支持此调用方式",
+    "image_unsupported": "该模型不支持生图",
     "busy": "该模型并发已满",
     "cooldown": "该模型冷却中",
     "free_expired": "免费期已过",

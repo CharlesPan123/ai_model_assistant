@@ -292,7 +292,6 @@ class ModelCandidate:
     free_until: float | None = None
     priority: int = 100
     billing_type: str = BILLING_FREE
-    capability: str = "chat"
 
     @property
     def key(self) -> str:
@@ -654,8 +653,8 @@ def build_candidates_from_configs(configs: Mapping[str, Mapping[str, object]]) -
         except (TypeError, ValueError):
             priority = definition.default_priority
         for model, free_until, billing_override in specs:
-            capability = "image" if model.startswith("image:") else "chat"
-            if capability == "image":
+            # 生图能力由厂商在调用时决定，不再用前缀区分候选；仅保留对旧配置 `image:模型名` 的兼容剥离
+            if model.startswith("image:"):
                 model = model[len("image:"):].strip()
                 if not model:
                     continue
@@ -669,7 +668,6 @@ def build_candidates_from_configs(configs: Mapping[str, Mapping[str, object]]) -
                     free_until=free_until,
                     priority=priority,
                     billing_type=billing_override or provider_billing,
-                    capability=capability,
                 )
             )
     candidates.sort(key=sort_key)

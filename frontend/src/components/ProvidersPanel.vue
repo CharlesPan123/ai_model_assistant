@@ -5,7 +5,6 @@ import { formatDateTime } from '../utils/format.js'
 
 const knownProviders = ref([])
 const models = ref([])
-const imageAvailable = ref(false)
 const loading = ref(true)
 const error = ref('')
 
@@ -90,7 +89,6 @@ async function load() {
     const data = await api.getProviders()
     knownProviders.value = data.known_providers || []
     models.value = data.models || []
-    imageAvailable.value = Boolean(data.image_available)
   } catch (err) {
     error.value = err.message || '加载失败'
   } finally {
@@ -122,8 +120,8 @@ onMounted(load)
       <span class="badge badge-red">已停用 {{ disabledCount }}</span>
       <span class="badge badge-gray">未配置 {{ unconfiguredCount }}</span>
       <span class="badge badge-gray">共 {{ knownProviders.length }} 家厂商</span>
-      <span :class="['badge', imageAvailable ? 'badge-green' : 'badge-gray']">
-        {{ imageAvailable ? '已配置生图模型' : '未配置生图模型' }}
+      <span class="badge badge-gray" title="生图请求会按顺序尝试已配置模型，由厂商决定是否支持；生成不了自动切换下一个">
+        生图：按厂商能力自动尝试
       </span>
     </div>
 

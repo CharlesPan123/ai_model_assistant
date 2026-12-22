@@ -120,12 +120,11 @@ function parseConfiguredModels() {
       const [nameAndUntil, tierLabel] = part.split('#')
       const [name, until] = nameAndUntil.split('@')
       const rawName = (name || '').trim()
-      const isImage = rawName.startsWith('image:')
-      const modelName = isImage ? rawName.slice(6) : rawName
+      // 兼容旧配置遗留的 image: 前缀：只用于按模型名匹配计费/截止时间，不再回填该前缀
+      const modelName = rawName.startsWith('image:') ? rawName.slice(6).trim() : rawName
       if (!modelName) return
       result[modelName] = {
         until: (until || '').trim(),
-        isImage,
         billing_type: billingTypeByLabel[(tierLabel || '').trim()] || '',
       }
     })
@@ -192,8 +191,7 @@ function applyFetchedModels() {
   const parts = chosen.map((item) => {
     // 复用同一套解析规则回填截止时间，避免拉取与填入两处解析出现偏差
     const until = existing[item.id] ? existing[item.id].until : ''
-    const name = existing[item.id]?.isImage ? `image:${item.id}` : item.id
-    const withUntil = until ? `${name}@${until}` : name
+    const withUntil = until ? `${item.id}@${until}` : item.id
     const tier = billingLabels[item.billing_type]
     return tier ? `${withUntil}#${tier}` : withUntil
   })
@@ -480,7 +478,8 @@ onMounted(load)
               :disabled="saving"
             />
             <small class="field-hint">
-              生图模型请在名称前加 <code>image:</code>，例如 <code>image:模型名#付费</code>；须确认该渠道支持 OpenAI 兼容生图接口并返回图片 URL。<br />
+              无需标记生图模型：发送明确画图请求时会按路由顺序调用模型的 <code>/images/generations</code>，
+              模型是否支持生图由厂商返回结果决定，生成不了会自动换下一个；生成结果需为可访问的图片 URL。<br />
               可写 <code>模型名@2026-12-31T23:59:59+08:00</code> 为单个模型指定免费截止时间；
               也可追加 <code>#免费 / #积分 / #付费</code> 单独标记某个模型的计费类型（如
               <code>deepseek-chat#付费</code>）；留空使用默认模型。

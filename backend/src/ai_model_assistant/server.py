@@ -1025,7 +1025,6 @@ def make_handler(app: AppContext) -> type[BaseHTTPRequestHandler]:
                     }
                 )
             snapshot["known_providers"] = providers
-            snapshot["image_available"] = router.has_image_candidates()
             self._send_json(HTTPStatus.OK, snapshot)
 
         # ---------- 免费额度领取任务清单（半自动提醒） ----------
@@ -1298,15 +1297,9 @@ def make_handler(app: AppContext) -> type[BaseHTTPRequestHandler]:
             include_usage = isinstance(stream_options, dict) and (
                 stream_options.get("include_usage") is True
             )
-            image_intent = image_prompt(messages)
-            # 未配置任何 image: 候选时不要硬失败：回退普通聊天，避免文本请求被
-            # 「生成流程图 / 图片描述」等误判后直接 503。真正需要生图时再配置 image: 模型。
-            is_image = bool(image_intent) and router.has_image_candidates()
-            if image_intent and not is_image:
-                print(
-                    f"[router] image intent ignored (no image candidates) key={record['id']}",
-                    flush=True,
-                )
+            # 模型是否具备生图能力由厂商在调用时决定：命中生图意图就逐个模型尝试生图接口，
+            # 生成失败自动切换下一个模型，不再依赖 image: 前缀手工标记。
+            is_image = bool(image_prompt(messages))
             # 图片请求不改走流式：仍返回普通 JSON，日志也按非流式记录
             stream = raw_stream and not is_image
             log_id = _start_usage_log(

@@ -87,8 +87,27 @@ def server_env(mysql_config, mysql_conn):
             yield {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}
             yield {"choices": [], "usage": {"prompt_tokens": 5, "completion_tokens": 7, "total_tokens": 12}}
 
+    class FakeImageProvider(Provider):
+        def __init__(self, candidate: ModelCandidate) -> None:
+            super().__init__(base_url=candidate.base_url, api_key=candidate.api_key, model=candidate.model)
+            self.candidate = candidate
+
+        def complete(self, messages: list[ChatMessage]) -> ChatResult:
+            received.append((self.candidate.key, [dict(m) for m in messages]))
+            if state["fail_all"] or self.candidate.provider == "zhipu":
+                raise ProviderError("该模型不支持生图", status=404, kind="unsupported")
+            return ChatResult(
+                content=f"![生成的图片](https://example.test/{self.candidate.model}.png)",
+                model=self.candidate.model,
+                finish_reason="stop",
+            )
+
     def make_router(candidates: list[ModelCandidate]) -> ModelRouter:
-        return ModelRouter(candidates, provider_factory=FakeProvider)
+        return ModelRouter(
+            candidates,
+            provider_factory=FakeProvider,
+            image_provider_factory=FakeImageProvider,
+        )
 
     app = AppContext(db_config=mysql_config, router_factory=make_router, static_dir=None)
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(app))
@@ -331,31 +350,78 @@ def test_keys_chat_failover_context_and_stats(server_env) -> None:
     assert status == 401 and payload["error"]["code"] == "invalid_api_key"
 
 
-def test_image_intent_without_image_models_falls_back_to_chat(server_env) -> None:
-    """未配置 image: 模型时，生图意图不应把普通聊天请求打成 503。"""
+def test_image_intent_discovers_capability_and_fails_over(server_env) -> None:
+    """生图能力由厂商决定：无需 image: 标记，按顺序逐个模型尝试，生成不了自动换下一个。"""
     base_url, _, received = server_env
     admin = HttpClient(base_url)
     admin.request("POST", "/api/auth/register", {"username": "alice", "password": "secret123"})
-    configure_provider(admin, "groq", {"api_key": "k1", "models": "llama-free"})
+    configure_provider(admin, "zhipu", {"api_key": "k1", "models": "glm-4-flash"})
+    configure_provider(admin, "groq", {"api_key": "k2", "models": "llama-free"})
 
-    status, _, key_payload = admin.request("POST", "/api/keys", {"name": "image-fallback"})
+    status, _, key_payload = admin.request("POST", "/api/keys", {"name": "image-auto"})
     assert status == 201
     headers = {"Authorization": f"Bearer {key_payload['key']}"}
 
     status, _, payload = admin.request(
         "POST",
         "/v1/chat/completions",
-        {"messages": [{"role": "user", "content": "生成一张猫的图片"}]},
+        {"messages": [{"role": "user", "content": "画一只橘猫"}]},
         headers,
     )
     assert status == 200
     assert payload["provider"] == "groq"
-    assert payload["choices"][0]["message"]["content"] == "echo[llama-free]: 生成一张猫的图片"
-    assert [key for key, _ in received] == ["groq:llama-free"]
+    assert payload["model"] == "llama-free"
+    assert (
+        "[生成的图片](https://example.test/llama-free.png)"
+        in payload["choices"][0]["message"]["content"]
+    )
+    # zhipu 被厂商判定不支持生图 → 自动切换 groq
+    assert [key for key, _ in received] == ["zhipu:glm-4-flash", "groq:llama-free"]
 
     status, _, providers = admin.request("GET", "/api/providers")
     assert status == 200
-    assert providers["image_available"] is False
+    assert "image_available" not in providers
+    assert [m["id"] for m in admin.request("GET", "/v1/models", headers=headers)[2]["data"]] == [
+        "glm-4-flash",
+        "llama-free",
+    ]
+
+    status, _, stats = admin.request("GET", "/api/stats")
+    assert status == 200
+    attempts = stats["recent"][0]["attempts"]
+    assert [(a["model"], a["status"], a["error_kind"]) for a in attempts] == [
+        ("glm-4-flash", "error", "image_unsupported"),
+        ("llama-free", "success", ""),
+    ]
+
+
+def test_image_intent_all_models_unavailable_returns_503(server_env) -> None:
+    base_url, state, _ = server_env
+    admin = HttpClient(base_url)
+    admin.request("POST", "/api/auth/register", {"username": "alice", "password": "secret123"})
+    configure_provider(admin, "groq", {"api_key": "k1", "models": "llama-free"})
+    state["fail_all"] = True
+    status, _, key_payload = admin.request("POST", "/api/keys", {"name": "image-fail"})
+    assert status == 201
+    headers = {"Authorization": f"Bearer {key_payload['key']}"}
+
+    status, _, payload = admin.request(
+        "POST",
+        "/v1/chat/completions",
+        {"messages": [{"role": "user", "content": "画一只猫"}]},
+        headers,
+    )
+    assert status == 503
+    assert payload["error"]["code"] == "all_models_exhausted"
+    # 失败尝试随错误体返回，便于客户端定位是哪个模型不支持生图
+    assert [(a["model"], a["status"], a["error_kind"]) for a in payload["attempts"]] == [
+        ("llama-free", "error", "image_unsupported")
+    ]
+    status, _, stats = admin.request("GET", "/api/stats")
+    attempts = stats["recent"][0]["attempts"]
+    assert [(a["model"], a["status"], a["error_kind"]) for a in attempts] == [
+        ("llama-free", "error", "image_unsupported")
+    ]
 
 
 def test_admin_user_management_and_disable_login(server_env) -> None:

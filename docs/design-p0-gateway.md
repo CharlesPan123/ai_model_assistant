@@ -77,8 +77,8 @@ client_wants_usage = bool(
 ```
 
 - `stream` 为假：走现有 `route()`，行为不变。
-- 生图意图（`image_prompt(messages)` 为真）仅在 `router.has_image_candidates()` 为真时进入 `route_image()`；未配置任何 `image:` 候选时回退普通聊天，避免普通文本请求被误判后直接 503，并记录 info 日志。
-- `stream` 为真且命中已配置的生图模型：沿用现有非流式 JSON 返回（图片不走流式，文档注明）。
+- 生图意图（`image_prompt(messages)` 为真）：进入 `route_image()`。模型是否具备生图能力完全由厂商在调用时决定，不再依赖 `image:` 前缀：按路由顺序对所有已配置模型调用 `/images/generations`，某个模型生成失败（不支持生图 / 内容被拒 / 网络、额度、服务异常等）一律切换到下一个模型，全部失败才返回 503 `all_models_exhausted`。
+- `stream` 为真且为生图意图：沿用现有非流式 JSON 返回（图片不走流式，文档注明）。
 - `stream` 为真：走 `router.route_stream(...)`，响应 `Content-Type: text/event-stream; charset=utf-8`。
 
 SSE 响应头（由 `StreamRelay` 在 header 提交时写出）：
@@ -309,7 +309,8 @@ AUTH_KEYWORDS = ("invalid api key", "incorrect api key", "unauthorized", "authen
 | `bad_response` | 200 但 JSON/SSE 无法解析、空流、无 choices | 是 | 15s / 300s | 典型 "免费网关返回了 HTML 错误页" |
 | `stream_interrupted` | 提交后上游流中断/读超时 | **否（已提交，不切换）** | 15s / 300s | 仍给该候选记冷却 |
 | `busy` | 并发通道未在等待时间内拿到 | 是（仅跳过，不算失败） | 不冷却 | 见 §4.4 lanes |
-| `unsupported` | provider 不支持流式 | 是（仅跳过） | 不冷却 | 理论上只有图片 provider |
+| `unsupported` | 上游不支持此调用方式（如不支持流式、生图接口返回图片 URL 不可用） | 是（仅跳过） | 不冷却 | 生图路由会将其升级为 `image_unsupported` |
+| `image_unsupported` | 生图接口 400/404/405/415/422/501（非内容审核）、错误体、无可用图片 URL | 是（生图路由始终切换下一个模型） | 3600s / 86400s | 使用独立健康键 `provider:model\|image`，不影响该模型继续用于聊天 |
 | `unknown` | 其他 | 是 | 15s / 300s | |
 
 其他规则：
@@ -395,7 +396,7 @@ class LanePool:
 - 捕获 `ProviderError` 后：`policy = classify(exc)`；`rest_until = health.record_failure(...)`（`policy.failover` 或 `stream` 场景外均安全）；attempt 增加 `rest_until`；`if policy.failover: continue`；否则 `raise RequestRejectedError(policy)`。
 - `RequestRejectedError`（放 `error_policy.py` 或 `model_router.py`）：携带 `policy`、`attempts`、`failover_count`。`server._post_chat` 捕获它 → 记录 `log_call(status="failed", ...)` → `_send_openai_error(policy.client_http_status, policy.message, "invalid_request_error", policy.kind, attempts=...)`（如 `context_length_exceeded`）。
 - 上下文超长：`policy.kind == "context_overflow"` 且仍有后续候选 → 不冷却、继续；如果循环结束全部失败且**没有**任何候选成功，且所有失败均为 `context_overflow`/被跳过 → 抛 `RequestRejectedError`（400）。实现上：循环中记录 `saw_overflow`；结束时若 `saw_overflow` 且没有"实质失败"（网络/冷却/额度等）则按 400 返回，否则维持 503 `all_models_exhausted`。
-- 图片路由 `route_image()` 本身不改；`server._post_chat` 仅在 `router.has_image_candidates()` 为真时进入图片路由，否则按聊天处理。
+- 图片路由 `route_image()`：模型是否支持生图由厂商决定，不再区分 chat / image 两类候选（旧配置的 `image:` 前缀仅做兼容剥离）。按路由计划（免费期 → 生图冷却 → 独立生图成功缓存优先）逐个模型调用生图接口，任何失败都切换到下一个模型；无生图冷却的候选继续尝试，`image_unsupported` 冷却中的候选不再探测。
 
 ---
 
@@ -442,7 +443,7 @@ def fit_window(messages, options, meta: ModelMeta | None) -> Literal["ok", "unkn
 
 - 计划阶段对每个候选：`free_expired` → `cooldown` → `fit_window`；`overflow` 记 `skipped/context_overflow`（`error=f"请求估算约 {needed} tokens，超过该模型窗口 {window}"`），不冷却、不调用。
 - 未知窗口（`unknown`）：放行，照常调用。
-- `image` 能力候选跳过窗口预检。
+- 生图路由不做上下文窗口预检（`check_context=False`）。
 - 终止判定：若最终无候选成功，且存在 `saw_overflow` 且不存在非 overflow 的实质失败（`error` 状态的网络/额度/服务错误或冷却跳过）→ 返回 400 `context_length_exceeded`（`RequestRejectedError`）；否则返回现有 503 `all_models_exhausted`。
 - `GET /api/providers`（`router.snapshot()`）：模型条目增加 `context_window`（可空），`ProvidersPanel.vue` 展示为 "32k" / "未知"。
 
