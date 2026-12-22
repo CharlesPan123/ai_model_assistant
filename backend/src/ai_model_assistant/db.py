@@ -156,6 +156,51 @@ def _migrate_users(cursor) -> None:
         )
 
 
+def _ensure_column(cursor, table: str, column: str, ddl: str) -> None:
+    cursor.execute(f"SHOW COLUMNS FROM `{table}` LIKE %s", (column,))
+    if cursor.fetchone() is None:
+        cursor.execute(ddl)
+
+
+def _migrate_p0_columns(cursor) -> None:
+    """兼容旧库：补充 P0 网关所需的流式/提交点/冷却列（幂等）。"""
+    _ensure_column(
+        cursor,
+        "usage_logs",
+        "stream",
+        "ALTER TABLE usage_logs ADD COLUMN stream TINYINT(1) NOT NULL DEFAULT 0 "
+        "COMMENT '是否流式请求：1是 0否' AFTER failover_count",
+    )
+    _ensure_column(
+        cursor,
+        "usage_logs",
+        "first_token_ms",
+        "ALTER TABLE usage_logs ADD COLUMN first_token_ms INT UNSIGNED NOT NULL DEFAULT 0 "
+        "COMMENT '首 token 延迟（毫秒；仅流式且产生内容时大于 0）' AFTER duration_ms",
+    )
+    _ensure_column(
+        cursor,
+        "usage_attempts",
+        "first_token_ms",
+        "ALTER TABLE usage_attempts ADD COLUMN first_token_ms INT UNSIGNED NOT NULL DEFAULT 0 "
+        "COMMENT '该候选首 token 延迟（毫秒；仅流式）' AFTER duration_ms",
+    )
+    _ensure_column(
+        cursor,
+        "usage_attempts",
+        "committed",
+        "ALTER TABLE usage_attempts ADD COLUMN committed TINYINT(1) NOT NULL DEFAULT 0 "
+        "COMMENT '是否为最终对外提交内容的候选（流式提交后不再切换）' AFTER first_token_ms",
+    )
+    _ensure_column(
+        cursor,
+        "usage_attempts",
+        "rest_until",
+        "ALTER TABLE usage_attempts ADD COLUMN rest_until DATETIME NULL DEFAULT NULL "
+        "COMMENT '本次失败后该候选的冷却截止时间（UTC；无冷却为 NULL）' AFTER committed",
+    )
+
+
 def init_db(config: DatabaseConfig | None = None) -> None:
     """创建数据库（如不存在）并初始化全部表结构（幂等）。"""
     cfg = config or DatabaseConfig.from_env()
@@ -182,6 +227,7 @@ def init_db(config: DatabaseConfig | None = None) -> None:
             _migrate_users(cursor)
             _migrate_provider_configs(cursor)
             _migrate_provider_billing_type(cursor)
+            _migrate_p0_columns(cursor)
     finally:
         connection.close()
 

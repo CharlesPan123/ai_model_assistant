@@ -6,7 +6,9 @@ Python 后端（MySQL + PyMySQL），提供：
 - 项目 API Key 管理（创建 / 列表 / 注销，明文仅创建时返回一次）
 - 厂商 API Key 配置（每个用户独立配置自己的厂商，密钥 Fernet 加密后保存到 MySQL，接口仅返回脱敏末四位）
 - 统一 OpenAI 兼容接口 `POST /v1/chat/completions`：按 API Key 所属用户的配置与优先级尝试免费模型渠道，模型免费期已过或调用失败（限流 / 额度耗尽 / 密钥失效等）时自动切换到下一个，并携带完整上下文
-- 用量统计：按 API Key、按厂商 / 模型统计当前用户自己的请求数、累计耗时、自动切换次数、Token 用量与最近调用记录
+- 错误分类与冷却：区分可切换 / 不可切换错误，`Retry-After` 与指数退避冷却持久化到 `candidate_health`；请求前按模型上下文窗口预检；同一候选并发受限
+- 流式响应（SSE）：`stream: true` 时在首个有意义内容提交前可无感切换上游，提交后失败不再切换；支持 `stream_options.include_usage`
+- 用量统计：按 API Key、按厂商 / 模型统计当前用户自己的请求数、累计耗时、自动切换次数、Token 用量与最近调用记录（含跳过原因、首 token 延迟、提交标记与冷却截止时间）
 - 全功能按用户（租户）隔离：管理员与其他角色权限完全一致，每个账户只能看到并使用自己的 API Key、厂商配置、模型路由、调用日志与统计
 - MySQL 存储：启动时自动建库建表（`ai_model_assistant`），所有表与字段均带中文注释
 
@@ -24,20 +26,25 @@ backend/
 │   ├── api_keys.py               # 项目 API Key 管理
 │   ├── assistant.py              # CLI 对话上下文
 │   ├── auth.py                   # 用户注册、登录、会话
+│   ├── candidate_health.py       # 候选冷却 / 健康状态（内存 + MySQL 写穿）
 │   ├── cli.py                    # 命令行入口
 │   ├── config.py                 # 环境变量 / .env / MySQL 配置
+│   ├── context_window.py         # 上下文窗口目录、token 估算与预检
 │   ├── db.py                     # MySQL 连接、建库建表（python -m ai_model_assistant.db）
-│   ├── model_router.py           # 免费模型自动切换路由器
+│   ├── error_policy.py           # 错误分类、冷却策略、Retry-After 解析与脱敏
+│   ├── lanes.py                  # 每 (用户, 候选) 并发通道
+│   ├── model_router.py           # 免费模型自动切换路由器（含流式 route_stream）
 │   ├── provider_configs.py       # 厂商配置 CRUD、密钥加密与候选模型加载
 │   ├── security.py               # 密码哈希、令牌、Fernet 加解密
-│   ├── server.py                 # HTTP 服务（账号、Key、统计、渠道、厂商配置、/v1 接口）
+│   ├── server.py                 # HTTP 服务（账号、Key、统计、渠道、厂商配置、/v1 接口与 SSE）
+│   ├── stream_relay.py           # SSE 头提交、心跳、chunk 重写与提交点状态机
 │   ├── usage.py                  # 调用日志与用量统计查询
 │   ├── prompts/system.txt
 │   ├── sql/schema.sql            # MySQL 表结构（含完整表注释与字段注释）
 │   └── providers/
 │       ├── __init__.py
-│       ├── base.py               # Provider 抽象与 ProviderError
-│       ├── openai_compat.py      # OpenAI 兼容调用与错误分类
+│       ├── base.py               # Provider 抽象、ProviderError 与流式默认实现
+│       ├── openai_compat.py      # OpenAI 兼容调用、SSE 解析与错误分类
 │       └── registry.py           # 24 个免费厂商定义、默认地址/模型与配置解析
 └── tests/                        # pytest 测试（使用独立的 ai_model_assistant_test 库）
 ```
@@ -158,13 +165,14 @@ python -m ai_model_assistant.server
 
 ### 自动切换规则
 
-1. 模型配置的 `free_until` 已过期（`free_expired`）的候选直接跳过。
-2. 没有成功缓存时，按配置顺序逐个尝试候选；某个模型调用失败就继续尝试下一个。
-3. 一旦某个模型成功，它会被记入成功缓存：**后续请求只调用这个缓存的模型**，不再逐个尝试其他候选，也不需要等待冷却。
-4. 缓存的模型失败时立即从缓存移除，并在本次请求内继续按配置顺序兜底尝试其余候选；厂商被停用、模型被删除或免费期过期时缓存同样会被删除。
+1. 模型配置的 `free_until` 已过期（`free_expired`）的候选直接跳过；冷却中（`resting`）、上下文窗口放不下（`context_overflow`）或并发名额已满（`busy`）的候选也会跳过并记入尝试明细。
+2. 没有成功缓存时，按配置顺序逐个尝试候选（免费 → 积分 → 付费，同类按优先级）；错误按类型处理：请求参数错误（400/413/422）、内容审核拦截不切换也不冷却；额度耗尽 / 密钥失效 / 限流 / 5xx / 超时 / 网络异常等切换并进入冷却；上下文超窗只切换不冷却。
+3. 一旦某个模型成功，它会被记入成功缓存：**后续请求优先只调用这个缓存的模型**，不再逐个尝试其他候选；冷却中的候选排到最后，每轮最多探测最早恢复的一个，成功调用后清空冷却与连续失败计数。
+4. 缓存的模型失败时立即从缓存移除，并在本次请求内继续兜底尝试其余候选；厂商被停用、模型被删除或免费期过期时缓存同样会被删除。
 5. 每次切换都把**同一份完整 messages 上下文**发给下一个模型，因此新厂商可以接着上文继续对话。
-6. 当所有已配置模型都失败或免费期已过时，接口返回 `503` 和 `all_models_exhausted`，并记录失败日志。
-7. 成功缓存持久化到 MySQL 的 `router_state` 表，跨进程、跨服务重启生效；修改厂商配置后路由器会立即重建，缓存中的厂商/模型若已失效会被自动清除。
+6. 当所有已配置模型都不可用 / 免费期已过时，返回 `503` 和 `all_models_exhausted`；若所有候选都因上下文超窗而不可用且无其他实质失败，返回 `400` 和 `context_length_exceeded`；两种失败都会记录日志。
+7. 流式请求在首个有意义内容发给客户端之前可无感切换候选；提交后失败不再切换，改为发送 SSE 错误事件与 `[DONE]`；客户端主动断开不冷却厂商也不清除成功缓存。全部候选在提交前失败时尚未发送 SSE 头，仍返回普通 JSON 错误响应。
+8. 成功缓存持久化到 MySQL 的 `router_state` 表，冷却 / 失败状态持久化到 `candidate_health` 表，跨进程、跨服务重启生效；修改厂商配置后路由器会立即重建，缓存中的厂商/模型若已失效会被自动清除。
 
 ## Docker
 
@@ -232,10 +240,12 @@ curl -X POST http://127.0.0.1:8000/v1/chat/completions \
   }'
 ```
 
-- 兼容 OpenAI Chat Completions 请求 / 响应格式，`model` 字段可随意填写（由后端自动路由）；响应额外包含 `provider`（最终命中的厂商标识）
+- 兼容 OpenAI Chat Completions 请求 / 响应格式，`model` 字段可随意填写（由后端自动路由）；非流式响应额外包含 `provider`（最终命中的厂商标识）
 - 成功响应中 `usage` 包含 `prompt_tokens` / `completion_tokens` / `total_tokens`
 - 上下文由客户端在每次请求的 `messages` 中携带（标准 OpenAI 用法），切换厂商时后端原样传递完整历史
-- 全部模型不可用时返回 `503`：`{"error":{"code":"all_models_exhausted",...},"attempts":[...]}`
+- 全部模型不可用时返回 `503`：`{"error":{"code":"all_models_exhausted",...},"attempts":[...]}`；全部候选上下文超窗且无其他实质失败时返回 `400`（`context_length_exceeded`）
+- 流式响应：请求体 `"stream": true`（严格布尔；其他值视为非流式）时返回 `Content-Type: text/event-stream; charset=utf-8`，响应头含 `Cache-Control: no-cache, no-transform`、`X-Accel-Buffering: no`、`Connection: close`。每个 chunk 重写为统一的 `chat.completion.chunk`（同一 `id`、`object`、`model`、`provider`）；仅当 `"stream_options": {"include_usage": true}` 时转发末尾的 usage 尾块；结束发送 `data: [DONE]`。提交后失败发送 `data: {"error": {...}}` 再发 `[DONE]`；客户端断开不冷却厂商。图片生成请求即使带 `stream: true` 仍按非流式 JSON 返回
+- SSE 经 Nginx 反代时必须关闭缓冲（`proxy_buffering off; proxy_cache off;`），仓库的 `deploy/nginx.docker.conf` 与 `deploy/nginx.conf.example` 已配置
 - `GET /v1/models`（同样需要 Bearer Key）返回当前已加载的模型列表
 
 ### 外部工作流调用记录上报（无法经过本服务时使用）
@@ -280,6 +290,13 @@ pytest
 | `AI_COOKIE_SECURE` | `0` | 设为 `1` 时 Cookie 附加 `Secure`（HTTPS 部署） |
 | `AI_STATIC_DIR` | `frontend/dist` | 后端托管的前端构建产物目录 |
 | `AI_SECRET_KEY_FILE` | `backend/data/secret.key` | 厂商 API Key 加密密钥文件路径 |
+| `AI_CHAT_TIMEOUT_SECONDS` | `60` | 单次上游请求网络超时（秒）；流式响应下作用于每次 socket 读 |
+| `AI_STREAM_HOLD_HEARTBEAT_SECONDS` | `3` | 首个有意义内容前发送 SSE 心跳注释的间隔（秒） |
+| `AI_STREAM_KEEPALIVE_SECONDS` | `5` | 内容提交后无新 chunk 时发送 keep-alive 注释的间隔（秒） |
+| `AI_STREAM_TOTAL_TIMEOUT_SECONDS` | `600` | 单次流式响应的总超时（秒） |
+| `AI_CANDIDATE_MAX_CONCURRENCY` | `3` | 每 `(用户, 候选模型)` 同时进行的上游调用上限（仅本进程） |
+| `AI_CANDIDATE_QUEUE_SECONDS` | `5` | 并发名额已满时等待的最长秒数，超时后跳过该候选（`busy`） |
+| `AI_CONTEXT_SAFETY_FACTOR` | `1.15` | 上下文窗口 token 估算安全系数（小于 1 时回退默认值） |
 
 ### 通过聊天接口生成图片
 
@@ -287,4 +304,4 @@ pytest
 
 ### 控制聊天响应时长
 
-`/v1/chat/completions` 支持将上游传入的 `max_tokens` 或 `max_completion_tokens` 转发至模型渠道（只能指定一个正整数）；请根据任务设置合适的输出上限。较小的上限可能截断答案，具体支持情况以渠道为准。服务目前等待完整回复，不支持流式输出；输出限制不保证固定响应时间。统计页显示每次调用的输入、输出 Token 及模型尝试耗时，可用于排查。`AI_CHAT_TIMEOUT_SECONDS` 可配置单次请求的网络超时（默认 60 秒），超时后会尝试其他候选；它并非整体请求时限，过短可能增加失败、重复请求和费用。
+`/v1/chat/completions` 支持将上游传入的 `max_tokens` 或 `max_completion_tokens` 转发至模型渠道（只能指定一个正整数）；请根据任务设置合适的输出上限。较小的上限可能截断答案，具体支持情况以渠道为准。默认等待完整回复（非流式 JSON）；传入 `"stream": true` 可获取 SSE 流式响应。统计页显示每次调用的输入、输出 Token、是否流式、首 token 延迟及模型尝试耗时，可用于排查。`AI_CHAT_TIMEOUT_SECONDS` 可配置单次请求的网络超时（默认 60 秒），超时后会尝试其他候选；它并非整体请求时限，过短可能增加失败、重复请求和费用。流式请求另有 `AI_STREAM_HOLD_HEARTBEAT_SECONDS` / `AI_STREAM_KEEPALIVE_SECONDS` / `AI_STREAM_TOTAL_TIMEOUT_SECONDS` 可调。

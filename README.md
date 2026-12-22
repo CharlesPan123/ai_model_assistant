@@ -10,11 +10,14 @@ AI 模型助手全栈项目：登录注册 + 多租户个人空间，签发每�
 - **厂商 API Key 配置**：无论管理员还是普通用户，登录后都可在「厂商 API Key 配置」页面填写自己各厂商的 API Key、模型列表、免费截止时间、接口地址与优先级；密钥加密保存到 MySQL（Fernet 对称加密，仅展示末四位），保存后仅对当前账户立即生效，**无需写进 `.env`，也无需重启服务**
 - **免费模型聚合与自动切换**：内置智谱 BigModel、DeepSeek、硅基流动 SiliconFlow、通义千问 DashScope、Groq、OpenRouter、Google Gemini、NVIDIA NIM、魔搭 ModelScope、讯飞星火 Spark、百度千帆、Cloudflare Workers AI、SambaNova Cloud、Kilo Gateway、Cohere Trial、Requesty、Typhoon、模力方舟 Moark、Gonka Broker、MegaNova AI、SEA-LION、商汤 SenseNova、火山方舟 Volcengine Ark、腾讯云 TokenHub 共 24 家厂商（统一 OpenAI 兼容适配，已填写 API Key 且启用的厂商才参与路由）
   - 模型免费期已过（可配置截止时间）或接口报错（限流 / 额度耗尽 / 余额不足 / 密钥失效 / 网络异常等）时自动切换到下一个免费模型
-  - 切换时携带同一份完整对话上下文，新厂商可以接着上文继续回答
-  - 直到所有已接入的免费模型都在冷却 / 过期，返回明确错误并在冷却结束后自动恢复
-- **用量统计**：按当前账户、按 API Key、按厂商 / 模型统计请求数、成功率、累计调用耗时、平均耗时、自动切换次数、Token 用量、最近调用记录（仅本人可见）
+  - 错误按类型分类处理：请求参数错误 / 内容审核 / 上下文超窗不冷却厂商；额度耗尽 / 密钥失效等进入持久化冷却（支持 `Retry-After` 与指数退避）；同一候选并发受限
+  - 请求发出前按模型上下文窗口预检，放不下的候选直接跳过；切换时携带同一份完整对话上下文，新厂商可以接着上文继续回答
+  - 支持 `stream: true` 的 SSE 流式响应（OpenAI Chat Completions 兼容）：首个有意义内容发出前仍可无感切换上游，提交后失败返回 SSE 错误事件，不再切换
+  - 直到所有已接入的免费模型都在冷却 / 过期，返回明确错误（全部放不下时为 `400 context_length_exceeded`，否则为 `503 all_models_exhausted`）并在冷却结束后自动恢复
+- **用量统计**：按当前账户、按 API Key、按厂商 / 模型统计请求数、成功率、累计调用耗时、平均耗时、自动切换次数、Token 用量、最近调用记录（含跳过原因、首 token 耗时、是否已提交与冷却截止时间，仅本人可见）
+- **模型渠道状态**：`/api/providers` 与后台页面展示当前账户已加载模型的状态（可用 / 冷却中 / 免费期已过）、上下文窗口、冷却截止时间与原因
 - **统一 OpenAI 兼容入口**：`POST /v1/chat/completions`，用项目签发的 `sk-aima-...` 作为 Bearer Key 即可调用
-- **MySQL 存储**：数据库 `ai_model_assistant`，5 张表（`users`、`sessions`、`api_keys`、`provider_configs`、`usage_logs`），所有表与字段均有完整中文注释
+- **MySQL 存储**：数据库 `ai_model_assistant`，共 10 张表（`users`、`sessions`、`api_keys`、`provider_configs`、`usage_logs`、`usage_attempts`、`claim_tasks`、`router_state`、`candidate_health`、`model_catalog`），所有表与字段均有完整中文注释；旧库启动时自动幂等迁移
 
 ## 目录结构
 
@@ -42,29 +45,40 @@ ai_model_assistant/
 │   │   ├── api_keys.py                   # 项目 API Key 创建 / 列表 / 校验 / 吊销
 │   │   ├── assistant.py                  # CLI 对话上下文
 │   │   ├── auth.py                       # 注册、登录、会话管理
+│   │   ├── candidate_health.py           # 候选冷却 / 健康状态（内存 + MySQL 写穿）
 │   │   ├── cli.py                        # 命令行交互入口
 │   │   ├── config.py                     # .env / MySQL 配置
+│   │   ├── context_window.py             # 模型上下文窗口目录、token 估算与预检
 │   │   ├── db.py                         # MySQL 连接与自动建库建表
-│   │   ├── model_router.py               # 免费模型自动切换路由器
+│   │   ├── error_policy.py               # 错误分类、冷却策略、Retry-After 解析与脱敏
+│   │   ├── lanes.py                      # 每 (用户, 候选) 并发通道
+│   │   ├── model_router.py               # 免费模型自动切换路由器（含流式 route_stream）
 │   │   ├── provider_configs.py           # 厂商配置（MySQL CRUD + 密钥加密/脱敏）
 │   │   ├── security.py                   # PBKDF2 密码哈希、令牌、Fernet 加解密
-│   │   ├── server.py                     # HTTP API 服务
+│   │   ├── server.py                     # HTTP API 服务（含 SSE 输出）
+│   │   ├── stream_relay.py               # SSE 头提交、心跳、chunk 重写与提交点状态机
 │   │   ├── usage.py                      # 调用日志与统计查询
 │   │   ├── prompts/system.txt
 │   │   ├── sql/schema.sql                # MySQL 表结构（完整表注释 + 字段注释）
 │   │   └── providers/
 │   │       ├── __init__.py
-│   │       ├── base.py                   # Provider 抽象接口
-│   │       ├── openai_compat.py          # OpenAI 兼容调用与错误分类
+│   │       ├── base.py                   # Provider 抽象接口（含流式）
+│   │       ├── openai_compat.py          # OpenAI 兼容调用、SSE 解析与错误分类
 │   │       └── registry.py               # 免费厂商定义、默认地址/模型与配置解析
 │   └── tests/                            # pytest 测试（使用独立的 ai_model_assistant_test 库）
 │       ├── conftest.py
 │       ├── test_assistant.py
+│       ├── test_candidate_health.py
+│       ├── test_context_window.py
+│       ├── test_error_policy.py
+│       ├── test_lanes.py
 │       ├── test_provider_configs.py
 │       ├── test_registry.py
 │       ├── test_router.py
+│       ├── test_router_p0.py
 │       ├── test_server.py
-│       └── test_store.py
+│       ├── test_store.py
+│       └── test_streaming.py
 └── frontend/                             # Vue 3 + Vite 前端项目
     ├── .env.example
     ├── index.html
@@ -106,7 +120,7 @@ pip install -e ".[dev]"
 ai-assistant-server
 ```
 
-MySQL 库表也可手动初始化：`python -m ai_model_assistant.db`（会创建 `ai_model_assistant` 数据库及带注释的 5 张表）。
+MySQL 库表也可手动初始化：`python -m ai_model_assistant.db`（会创建 `ai_model_assistant` 数据库及带注释的表，旧库自动幂等迁移）。
 
 ### 2. 启动前端（Node.js 18+）
 
@@ -148,7 +162,27 @@ resp = client.chat.completions.create(
 print(resp.choices[0].message.content)
 ```
 
-6. 回到后台「使用统计」查看当前账户每个 API Key 使用了哪个厂商和模型、累计耗时、切换次数与 Token 用量（仅本人可见）。
+流式调用（SSE）示例：
+
+```python
+stream = client.chat.completions.create(
+    model="auto",
+    messages=[{"role": "user", "content": "你好"}],
+    stream=True,
+    stream_options={"include_usage": True},
+)
+for chunk in stream:
+    delta = chunk.choices[0].delta.content if chunk.choices else None
+    if delta:
+        print(delta, end="")
+```
+
+- 仅当请求体 `"stream": true`（严格布尔）时返回 `Content-Type: text/event-stream`；`stream_options.include_usage` 也须严格为 `true` 才会在末尾转发 usage 尾块。
+- 首个有意义内容（非空文本 / 推理内容 / 工具调用 / 非空 finish_reason 等）发出前，失败会自动无感切换上游；提交后失败不再切换，改为发送 SSE 错误事件与 `data: [DONE]`。纯 role 占位块、空 delta 不会提前锁定候选。
+- 客户端断开不会冷却厂商，也不会清除成功缓存。图片生成请求即使带 `stream: true` 仍按非流式 JSON 返回。
+- 反向代理必须关闭缓冲（仓库的 `deploy/nginx*.conf` 已配置 `proxy_buffering off; proxy_cache off;`），否则事件会被攒到流结束才输出。
+
+6. 回到后台「使用统计」查看当前账户每个 API Key 使用了哪个厂商和模型、累计耗时、切换次数与 Token 用量；逐次尝试明细会显示跳过原因、流式/首 token 耗时、是否已提交与冷却截止时间（仅本人可见）。
 
 ## 后台配置的免费模型厂商
 
@@ -282,10 +316,13 @@ docker compose logs -f nginx
 
 ## 模型切换与上下文说明
 
-- 每次 `POST /v1/chat/completions` 按优先级顺序尝试免费模型；免费期已过、限流（429）、额度 / 余额耗尽、密钥失效、5xx / 网络异常等都会触发切换到下一个模型
+- 每次 `POST /v1/chat/completions` 按 免费模型 → 积分模型 → 付费模型 及优先级顺序尝试候选；免费期已过、冷却中、上下文放不下或并发已满的候选会被跳过并记录原因
+- 错误按类型处理：限流（429，尊重 `Retry-After`）、额度 / 余额耗尽（402 或额度关键词）、密钥失效（401/403）、5xx / 超时 / 网络异常等切换候选并进入冷却；请求参数错误（400/413/422）、内容审核拦截、上下文超窗不会冷却厂商（上下文超窗仍可切换）
+- 冷却持久化到 `candidate_health` 表，默认额度耗尽 / 密钥失效 30 分钟、限流 60 秒、其他错误 15 秒，连续失败按 2 倍指数退避（有上限）；冷却中的候选排到最后，每轮最多探测最早恢复的一个；模型成功调用后清空冷却与连续失败计数
+- 请求发出前按模型上下文窗口估算 token 并预留输出空间，放不下的候选跳过；若所有候选都因上下文超窗而不可用且无其他实质失败，返回 HTTP 400（`context_length_exceeded`），否则返回 HTTP 503（`all_models_exhausted`）；失败调用同样会记录到用量统计
+- 当所有候选在流式提交前都失败时，因尚未发送 SSE 响应头，返回普通 JSON 错误（400 / 503）；提交后的失败写入 SSE `error` 事件并以 `[DONE]` 结束
 - 切换时同一请求的 `messages` 原样发给新模型，保证当前请求上下文不丢失；多轮对话请按 OpenAI 标准方式在每次请求中传入完整历史（包含之前模型生成的 assistant 回复），新模型即可接着上文继续
-- 失败模型进入冷却（默认：额度耗尽 / 密钥失效 30 分钟、限流 60 秒、其他错误 15 秒，均可用环境变量调整），冷却结束后自动恢复
-- 当所有已接入模型都不可用或免费期已过，返回 HTTP 503（`all_models_exhausted`），本次失败调用同样会记录到用量统计
+- 可用 `AI_CANDIDATE_MAX_CONCURRENCY` / `AI_CANDIDATE_QUEUE_SECONDS` / `AI_CONTEXT_SAFETY_FACTOR` / `AI_STREAM_*` 等环境变量调整并发、预检与流式超时（见 `backend/.env.example`）
 
 ## 数据库表（MySQL）
 
@@ -297,9 +334,14 @@ docker compose logs -f nginx
 | `sessions` | 用户登录会话表 | 会话令牌哈希、所属用户、创建 / 过期时间 |
 | `api_keys` | 项目 API Key 表 | Key ID、名称、Key 哈希、脱敏前缀 / 末四位、所属用户、创建 / 上次使用 / 吊销时间 |
 | `provider_configs` | 模型厂商配置表 | 所属用户、厂商标识（`(user_id, provider)` 联合主键）、API Key 密文与末四位、自定义接口地址、模型列表、免费截止时间、启用状态、优先级、修改人、创建 / 更新时间；每个用户独立配置、互不可见 |
-| `usage_logs` | API 调用用量日志表 | 用户、API Key、命中的厂商 / 模型、状态、总耗时、切换次数、各模型尝试明细 JSON、Token 用量、错误信息、调用时间 |
+| `usage_logs` | API 调用用量日志表 | 用户、API Key、命中的厂商 / 模型、状态、总耗时、是否流式、首 token 延迟、切换次数、各模型尝试明细 JSON、Token 用量、错误信息、调用时间 |
+| `usage_attempts` | API 调用逐次尝试明细表 | 每次候选调用 / 跳过一行：状态、错误类型与信息、耗时、首 token 延迟、是否已提交内容、冷却截止时间、缓存命中、Token 用量 |
+| `candidate_health` | 候选冷却与健康状态表 | 每 (用户, 候选模型) 一行：冷却截止时间与原因、连续失败次数、累计失败次数、最近错误 / 尝试 / 成功时间 |
+| `model_catalog` | 模型元数据目录表 | 全局共享的上下文窗口 / 最大输出 / 价格等元数据，供上下文预检使用；缺失时回退内置目录 |
+| `router_state` | 路由器成功缓存表 | 每个用户实际命中的成功候选，跨进程 / 重启复用 |
+| `claim_tasks` | 免费额度领取任务清单 | 按用户记录领取任务（ModelScope 每日额度等）上次手动标记已领取的时间 |
 
-所有表与字段均带有中文 `COMMENT` 注释；表之间通过外键关联（用户删除时级联删除会话、Key 与其厂商配置，配置修改人置空）。旧库启动时 `db.init_db()` 会自动把原全局 `provider_configs` 数据迁移到原修改人名下，并调整为按 `(user_id, provider)` 隔离的主键。
+所有表与字段均带有中文 `COMMENT` 注释；表之间通过外键关联（用户删除时级联删除会话、Key 与其厂商配置，配置修改人置空）。旧库启动时 `db.init_db()` 会自动建新表、补齐新增列，并把原全局 `provider_configs` 数据迁移到原修改人名下、调整为按 `(user_id, provider)` 隔离的主键。
 
 ## 测试
 

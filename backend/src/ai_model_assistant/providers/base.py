@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import Literal, TypedDict
+from typing import Iterator, Literal, TypedDict
 
 
 class ChatMessage(TypedDict):
@@ -57,6 +57,12 @@ class Provider(ABC):
     def complete_with_options(self, messages: list[ChatMessage], options: dict) -> ChatResult:
         """默认保持旧提供方兼容；支持选项的提供方可覆盖。"""
         return self.complete(messages)
+
+    def stream_with_options(
+        self, messages: list[ChatMessage], options: dict
+    ) -> Iterator[dict]:
+        """流式调用：产出 OpenAI chat.completion.chunk 形状的 dict；默认不支持。"""
+        raise ProviderError("该渠道暂不支持流式调用", kind="unsupported")
 
     def chat(self, messages: list[ChatMessage]) -> str:
         """兼容旧接口：只返回回复文本。"""

@@ -30,10 +30,11 @@ server {
         proxy_set_header Connection "";
 
         proxy_connect_timeout 10s;
-        # 大模型回答可能较慢，适当放宽读写超时
+        # 大模型回答可能较慢，适当放宽读写超时；SSE 流式响应需关闭代理缓冲/缓存
         proxy_send_timeout 300s;
         proxy_read_timeout 300s;
         proxy_buffering off;
+        proxy_cache off;
     }
 }
 
@@ -63,5 +64,6 @@ server {
 #         proxy_send_timeout 300s;
 #         proxy_read_timeout 300s;
 #         proxy_buffering off;
+#         proxy_cache off;
 #     }
 # }

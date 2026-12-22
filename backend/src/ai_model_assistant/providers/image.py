@@ -41,8 +41,8 @@ class ImageProvider(Provider):
             with urllib.request.urlopen(request, timeout=self.timeout) as response:
                 data = json.loads(response.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
-            kind, message = classify_http_error(exc.code, exc.read().decode("utf-8", errors="replace"))
-            raise ProviderError(message, status=exc.code, kind=kind) from exc
+            policy = classify_http_error(exc.code, exc.read().decode("utf-8", errors="replace"))
+            raise ProviderError(policy.message, status=exc.code, kind=policy.kind) from exc
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             raise ProviderError("无法连接生图接口或请求超时", kind="network") from exc
         except (ValueError, UnicodeError) as exc:

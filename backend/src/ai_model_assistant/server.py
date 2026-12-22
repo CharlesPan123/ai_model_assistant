@@ -59,14 +59,19 @@ from . import (
 )
 from .api_keys import ApiKeyError
 from .auth import AuthError
+from .candidate_health import HealthStore
 from .config import DatabaseConfig, load_dotenv
+from .context_window import ModelCatalog
+from .lanes import LanePool
 from .model_router import (
     AllModelsExhaustedError,
     ModelRouter,
+    RequestRejectedError,
     build_router,
     count_failovers,
     router_signature,
 )
+from .stream_relay import ClientDisconnected, StreamRelay
 from .claim_store import ClaimStoreError
 from .provider_configs import ProviderConfigError
 from .providers.image import image_prompt
@@ -93,8 +98,28 @@ class AppContext:
     session_days: int = 7
     static_dir: Path | None = None
     cookie_secure: bool = False
+    health: HealthStore | None = None
+    lanes: LanePool | None = None
+    catalog: ModelCatalog | None = None
+    stream_total_timeout: float = 600.0
+    stream_hold_heartbeat: float = 3.0
+    stream_keepalive: float = 5.0
     _routers: dict[int, ModelRouter] = field(default_factory=dict, init=False, repr=False)
     _router_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
+
+    def _attach_runtime(self, conn: pymysql.connections.Connection, user_id: int, router: ModelRouter) -> None:
+        """把冷却 / 并发 / 窗口目录挂到路由器；未注入组件时保持旧路由行为。"""
+        if self.health is not None:
+            self.health.load(conn, user_id)
+        if self.catalog is not None:
+            self.catalog.ensure_loaded(conn)
+        router.attach_runtime(
+            user_id=user_id,
+            health=self.health,
+            lanes=self.lanes,
+            catalog=self.catalog,
+            stream_total_timeout=self.stream_total_timeout,
+        )
 
     def get_router(self, conn: pymysql.connections.Connection, user_id: int) -> ModelRouter:
         """获取该用户专属的路由器，并在每次请求前校验厂商配置是否已变化。
@@ -116,6 +141,7 @@ class AppContext:
                 self._routers[user_id] = router
             # 同步仍有效的成功缓存：持久化值优先，失效时回退内存值；配置变更导致失效则清空
             router.set_preferred_key(_preferred_for(candidates, stored, memory))
+            self._attach_runtime(conn, user_id, router)
             return router
 
     def reload_router(self, conn: pymysql.connections.Connection, user_id: int) -> ModelRouter:
@@ -132,6 +158,7 @@ class AppContext:
             # 厂商停用/模型删除导致缓存失效：同步删除持久化缓存，避免下次请求又读回旧值
             if effective is None and stored is not None:
                 router_state.clear_preferred(conn, self.db_config, user_id)
+            self._attach_runtime(conn, user_id, router)
             self._routers[user_id] = router
             return router
 
@@ -156,6 +183,28 @@ def _preferred_for(
 
 def _is_truthy(value: str | None) -> bool:
     return (value or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _env_float(name: str, default: float, minimum: float = 0.0) -> float:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        return default
+    return value if value >= minimum else default
+
+
+def _env_int(name: str, default: int, minimum: int = 1) -> int:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        return default
+    return value if value >= minimum else default
 
 
 def _persist_usage_log(
@@ -199,10 +248,13 @@ def _start_usage_log(
     *,
     user_id: int,
     api_key_id: str,
+    stream: bool = False,
 ) -> int | None:
     """请求到达时立即写入一条「进行中」记录，失败时换新连接重试一次。"""
     try:
-        return usage.start_request(conn, user_id=user_id, api_key_id=api_key_id)
+        return usage.start_request(
+            conn, user_id=user_id, api_key_id=api_key_id, stream=stream
+        )
     except Exception:
         try:
             conn.rollback()
@@ -212,7 +264,9 @@ def _start_usage_log(
     retry_conn = None
     try:
         retry_conn = db.connect(db_config)
-        return usage.start_request(retry_conn, user_id=user_id, api_key_id=api_key_id)
+        return usage.start_request(
+            retry_conn, user_id=user_id, api_key_id=api_key_id, stream=stream
+        )
     except Exception:
         traceback.print_exc()
         return None
@@ -276,6 +330,9 @@ def _attempt_event_fields(
         "error_kind": str(attempt.get("error_kind") or ""),
         "error": str(attempt.get("error") or ""),
         "duration_ms": max(0, int(attempt.get("duration_ms") or 0)),
+        "first_token_ms": max(0, int(attempt.get("first_token_ms") or 0)),
+        "committed": bool(attempt.get("committed")),
+        "rest_until": attempt.get("rest_until"),
         "prompt_tokens": max(0, int(attempt.get("prompt_tokens") or 0)),
         "completion_tokens": max(0, int(attempt.get("completion_tokens") or 0)),
         "total_tokens": max(0, int(attempt.get("total_tokens") or 0)),
@@ -391,6 +448,9 @@ def _finish_attempt_log(
             "error_kind",
             "error",
             "duration_ms",
+            "first_token_ms",
+            "committed",
+            "rest_until",
             "prompt_tokens",
             "completion_tokens",
             "total_tokens",
@@ -1133,17 +1193,11 @@ def make_handler(app: AppContext) -> type[BaseHTTPRequestHandler]:
                 return
 
             started = time.perf_counter()
-            # 到达即落一条「进行中」记录，模型返回后再补齐实际执行的厂商与结果
-            log_id = _start_usage_log(
-                conn,
-                self.context.db_config,
-                user_id=record["user_id"],
-                api_key_id=record["id"],
-            )
-            print(
-                f"[usage] chat start key={record['id']} log_id={log_id}",
-                flush=True,
-            )
+            # 读取请求体后再落「进行中」记录，以便把 stream 标记一并写入；
+            # 请求体无效时 log_call 会走完整插入兜底，仍保证每次请求都留痕。
+            log_id: int | None = None
+            stream = False
+            include_usage = False
 
             def log_call(
                 *,
@@ -1157,6 +1211,8 @@ def make_handler(app: AppContext) -> type[BaseHTTPRequestHandler]:
                 completion_tokens: int = 0,
                 total_tokens: int = 0,
                 error: str = "",
+                stream: bool = False,
+                first_token_ms: int = 0,
             ) -> None:
                 """每一次进入本接口的请求都留痕（成功/失败一致记录）。"""
                 duration_ms = max(0, int(round((time.perf_counter() - started) * 1000)))
@@ -1177,6 +1233,8 @@ def make_handler(app: AppContext) -> type[BaseHTTPRequestHandler]:
                     completion_tokens=completion_tokens,
                     total_tokens=total_tokens,
                     error=error,
+                    stream=stream,
+                    first_token_ms=first_token_ms,
                 )
                 print(
                     f"[usage] chat done log_id={log_id} status={status} "
@@ -1234,6 +1292,26 @@ def make_handler(app: AppContext) -> type[BaseHTTPRequestHandler]:
                 self._send_openai_error(HTTPStatus.BAD_REQUEST, "不能同时指定 max_tokens 和 max_completion_tokens", "invalid_request_error", "invalid_parameter")
                 return
 
+            raw_stream = data.get("stream") is True
+            stream_options = data.get("stream_options")
+            include_usage = isinstance(stream_options, dict) and (
+                stream_options.get("include_usage") is True
+            )
+            is_image = image_prompt(messages)
+            # 图片请求不改走流式：仍返回普通 JSON，日志也按非流式记录
+            stream = raw_stream and not is_image
+            log_id = _start_usage_log(
+                conn,
+                self.context.db_config,
+                user_id=record["user_id"],
+                api_key_id=record["id"],
+                stream=stream,
+            )
+            print(
+                f"[usage] chat start key={record['id']} log_id={log_id} stream={stream}",
+                flush=True,
+            )
+
             def on_attempt_start(candidate: ModelCandidate, cache_hit: bool) -> object:
                 return _start_attempt_log(
                     conn,
@@ -1268,15 +1346,74 @@ def make_handler(app: AppContext) -> type[BaseHTTPRequestHandler]:
                     attempt=attempt,
                 )
 
-            try:
-                route = router.route_image if image_prompt(messages) else router.route
-                result = route(
-                    messages,
-                    options=options,
-                    on_attempt_start=on_attempt_start,
-                    on_attempt_finish=on_attempt_finish,
-                    on_attempt_skip=on_attempt_skip,
+            def send_sse_headers(headers: dict[str, str]) -> None:
+                try:
+                    self.send_response(HTTPStatus.OK)
+                    for key, value in headers.items():
+                        self.send_header(key, value)
+                    self.end_headers()
+                    self.wfile.flush()
+                except OSError as exc:
+                    raise ClientDisconnected() from exc
+
+            relay: StreamRelay | None = None
+            if stream:
+                relay = StreamRelay(
+                    send_headers=send_sse_headers,
+                    write=self.wfile.write,
+                    flush=self.wfile.flush,
+                    clock=self.context.clock,
+                    hold_after=self.context.stream_hold_heartbeat,
+                    keepalive_every=self.context.stream_keepalive,
+                    emit_usage_to_client=include_usage,
                 )
+
+            try:
+                if is_image:
+                    # 图片请求不支持流式，仍返回普通 JSON（与旧行为一致）
+                    result = router.route_image(
+                        messages,
+                        options=options,
+                        on_attempt_start=on_attempt_start,
+                        on_attempt_finish=on_attempt_finish,
+                        on_attempt_skip=on_attempt_skip,
+                    )
+                elif relay is not None:
+                    result = router.route_stream(
+                        messages,
+                        relay=relay,
+                        options=options,
+                        on_attempt_start=on_attempt_start,
+                        on_attempt_finish=on_attempt_finish,
+                        on_attempt_skip=on_attempt_skip,
+                    )
+                else:
+                    result = router.route(
+                        messages,
+                        options=options,
+                        on_attempt_start=on_attempt_start,
+                        on_attempt_finish=on_attempt_finish,
+                        on_attempt_skip=on_attempt_skip,
+                    )
+            except RequestRejectedError as exc:
+                _touch_last_used_safely(conn, self.context.db_config, record["id"])
+                log_call(
+                    status="failed",
+                    failover_count=exc.failover_count,
+                    attempts=exc.attempts,
+                    error=str(exc),
+                    stream=stream,
+                )
+                if relay is not None and relay.headers_sent:
+                    return
+                self._send_openai_error(
+                    exc.policy.client_http_status,
+                    str(exc),
+                    "invalid_request_error",
+                    exc.policy.code or exc.policy.kind,
+                    attempts=exc.attempts,
+                )
+                return
             except AllModelsExhaustedError as exc:  # noqa: PERF203
                 _touch_last_used_safely(conn, self.context.db_config, record["id"])
                 log_call(
@@ -1284,7 +1421,11 @@ def make_handler(app: AppContext) -> type[BaseHTTPRequestHandler]:
                     failover_count=exc.failover_count,
                     attempts=exc.attempts,
                     error=str(exc),
+                    stream=stream,
                 )
+                if exc.headers_sent or (relay is not None and relay.headers_sent):
+                    # route_stream 已在 SSE 中写入错误事件与 [DONE]，不能再写 JSON
+                    return
                 self._send_openai_error(
                     HTTPStatus.SERVICE_UNAVAILABLE,
                     str(exc),
@@ -1295,7 +1436,14 @@ def make_handler(app: AppContext) -> type[BaseHTTPRequestHandler]:
                 return
             except Exception as exc:  # 未预期异常也留痕，避免这次请求凭空消失
                 _touch_last_used_safely(conn, self.context.db_config, record["id"])
-                log_call(status="failed", error=f"内部错误：{exc}")
+                log_call(status="failed", error=f"内部错误：{exc}", stream=stream)
+                if relay is not None and relay.headers_sent:
+                    try:
+                        relay.fail(500, "服务内部错误", "internal_error")
+                        relay.finish()
+                    except ClientDisconnected:
+                        pass
+                    return
                 self._send_openai_error(
                     HTTPStatus.INTERNAL_SERVER_ERROR,
                     "服务内部错误",
@@ -1314,6 +1462,19 @@ def make_handler(app: AppContext) -> type[BaseHTTPRequestHandler]:
                 )
 
             _touch_last_used_safely(conn, self.context.db_config, record["id"])
+            if result.failed:
+                log_call(
+                    status="failed",
+                    provider=result.provider,
+                    provider_name=result.provider_name,
+                    model=result.model,
+                    failover_count=result.failover_count,
+                    attempts=result.attempts,
+                    error=result.error or result.error_kind or "流式响应失败",
+                    stream=stream,
+                    first_token_ms=result.first_token_ms,
+                )
+                return
             log_call(
                 status="success",
                 provider=result.provider,
@@ -1324,7 +1485,12 @@ def make_handler(app: AppContext) -> type[BaseHTTPRequestHandler]:
                 prompt_tokens=result.prompt_tokens,
                 completion_tokens=result.completion_tokens,
                 total_tokens=result.total_tokens,
+                stream=stream,
+                first_token_ms=result.first_token_ms,
             )
+            if result.streamed:
+                # 流式内容已由 StreamRelay 写完（含 [DONE]），不能再写 JSON
+                return
             self._send_json(
                 HTTPStatus.OK,
                 {
@@ -1409,6 +1575,15 @@ def build_app() -> AppContext:
         session_days=session_days,
         static_dir=static_dir,
         cookie_secure=_is_truthy(os.environ.get("AI_COOKIE_SECURE")),
+        health=HealthStore(db_config),
+        lanes=LanePool(
+            max_concurrency=_env_int("AI_CANDIDATE_MAX_CONCURRENCY", 3),
+            wait_seconds=_env_float("AI_CANDIDATE_QUEUE_SECONDS", 5.0),
+        ),
+        catalog=ModelCatalog(db_config),
+        stream_total_timeout=_env_float("AI_STREAM_TOTAL_TIMEOUT_SECONDS", 600.0),
+        stream_hold_heartbeat=_env_float("AI_STREAM_HOLD_HEARTBEAT_SECONDS", 3.0),
+        stream_keepalive=_env_float("AI_STREAM_KEEPALIVE_SECONDS", 5.0, minimum=0.05),
     )
 
 

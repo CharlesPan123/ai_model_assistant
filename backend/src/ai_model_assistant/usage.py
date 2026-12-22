@@ -135,6 +135,8 @@ def log_request(
     completion_tokens: int = 0,
     total_tokens: int = 0,
     error: str = "",
+    stream: bool = False,
+    first_token_ms: int = 0,
 ) -> int:
     """记录一次统一接口调用（无论成功失败），返回日志 ID。"""
     with conn.cursor() as cursor:
@@ -142,9 +144,9 @@ def log_request(
             """
             INSERT INTO usage_logs (
                 user_id, api_key_id, provider, provider_name, model, status,
-                duration_ms, failover_count, attempts_json,
+                duration_ms, first_token_ms, failover_count, stream, attempts_json,
                 prompt_tokens, completion_tokens, total_tokens, error, created_at
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             """,
             (
                 user_id,
@@ -154,7 +156,9 @@ def log_request(
                 model[:128],
                 status,
                 max(0, int(duration_ms)),
+                max(0, int(first_token_ms)),
                 max(0, int(failover_count)),
+                1 if stream else 0,
                 json.dumps(attempts, ensure_ascii=False),
                 max(0, int(prompt_tokens)),
                 max(0, int(completion_tokens)),
@@ -173,6 +177,7 @@ def start_request(
     *,
     user_id: int,
     api_key_id: str,
+    stream: bool = False,
 ) -> int:
     """请求进入统一接口时先写入一条「进行中」记录，返回日志 ID。
 
@@ -184,11 +189,11 @@ def start_request(
             """
             INSERT INTO usage_logs (
                 user_id, api_key_id, provider, provider_name, model, status,
-                duration_ms, failover_count, attempts_json,
+                duration_ms, first_token_ms, failover_count, stream, attempts_json,
                 prompt_tokens, completion_tokens, total_tokens, error, created_at
-            ) VALUES (%s, %s, '', '', '', 'pending', 0, 0, '[]', 0, 0, 0, '', %s)
+            ) VALUES (%s, %s, '', '', '', 'pending', 0, 0, 0, %s, '[]', 0, 0, 0, '', %s)
             """,
-            (user_id, api_key_id, epoch_to_db(time.time())),
+            (user_id, api_key_id, 1 if stream else 0, epoch_to_db(time.time())),
         )
         log_id = cursor.lastrowid
     conn.commit()
@@ -210,32 +215,46 @@ def finish_request(
     completion_tokens: int = 0,
     total_tokens: int = 0,
     error: str = "",
+    stream: bool | None = None,
+    first_token_ms: int = 0,
 ) -> None:
     """补齐「进行中」记录的最终结果（记录实际执行的厂商与模型）。"""
     with conn.cursor() as cursor:
+        assignments = [
+            "provider = %s",
+            "provider_name = %s",
+            "model = %s",
+            "status = %s",
+            "duration_ms = %s",
+            "first_token_ms = %s",
+            "failover_count = %s",
+            "attempts_json = %s",
+            "prompt_tokens = %s",
+            "completion_tokens = %s",
+            "total_tokens = %s",
+            "error = %s",
+        ]
+        params: list[Any] = [
+            provider[:32],
+            provider_name[:64],
+            model[:128],
+            status,
+            max(0, int(duration_ms)),
+            max(0, int(first_token_ms)),
+            max(0, int(failover_count)),
+            json.dumps(attempts, ensure_ascii=False),
+            max(0, int(prompt_tokens)),
+            max(0, int(completion_tokens)),
+            max(0, int(total_tokens)),
+            _truncate(error or "", 500),
+        ]
+        if stream is not None:
+            assignments.append("stream = %s")
+            params.append(1 if stream else 0)
+        params.append(log_id)
         cursor.execute(
-            """
-            UPDATE usage_logs SET
-                provider = %s, provider_name = %s, model = %s, status = %s,
-                duration_ms = %s, failover_count = %s, attempts_json = %s,
-                prompt_tokens = %s, completion_tokens = %s, total_tokens = %s,
-                error = %s
-            WHERE id = %s
-            """,
-            (
-                provider[:32],
-                provider_name[:64],
-                model[:128],
-                status,
-                max(0, int(duration_ms)),
-                max(0, int(failover_count)),
-                json.dumps(attempts, ensure_ascii=False),
-                max(0, int(prompt_tokens)),
-                max(0, int(completion_tokens)),
-                max(0, int(total_tokens)),
-                _truncate(error or "", 500),
-                log_id,
-            ),
+            "UPDATE usage_logs SET " + ", ".join(assignments) + " WHERE id = %s",
+            params,
         )
     conn.commit()
 
@@ -284,13 +303,17 @@ def finish_attempt(
     prompt_tokens: int = 0,
     completion_tokens: int = 0,
     total_tokens: int = 0,
+    first_token_ms: int = 0,
+    committed: bool = False,
+    rest_until: float | None = None,
 ) -> None:
-    """补齐某条厂商调用明细的最终状态、耗时与 Token。"""
+    """补齐某条厂商调用明细的最终状态、耗时、Token、首 token 与冷却信息。"""
     with conn.cursor() as cursor:
         cursor.execute(
             """
             UPDATE usage_attempts SET
                 status = %s, error_kind = %s, error = %s, duration_ms = %s,
+                first_token_ms = %s, committed = %s, rest_until = %s,
                 prompt_tokens = %s, completion_tokens = %s, total_tokens = %s,
                 finished_at = %s
             WHERE id = %s
@@ -300,6 +323,9 @@ def finish_attempt(
                 error_kind[:32],
                 _truncate(error or "", 500),
                 max(0, int(duration_ms)),
+                max(0, int(first_token_ms)),
+                1 if committed else 0,
+                epoch_to_db(rest_until),
                 max(0, int(prompt_tokens)),
                 max(0, int(completion_tokens)),
                 max(0, int(total_tokens)),
@@ -325,6 +351,9 @@ def log_attempt_event(
     prompt_tokens: int = 0,
     completion_tokens: int = 0,
     total_tokens: int = 0,
+    first_token_ms: int = 0,
+    committed: bool = False,
+    rest_until: float | None = None,
 ) -> int:
     """一次性写入已结束的厂商尝试（如未真正发起请求的 skipped 记录）。"""
     now = epoch_to_db(time.time())
@@ -333,9 +362,9 @@ def log_attempt_event(
             """
             INSERT INTO usage_attempts (
                 request_id, provider, provider_name, model, cache_hit, status,
-                error_kind, error, duration_ms, prompt_tokens, completion_tokens,
-                total_tokens, created_at, finished_at
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                error_kind, error, duration_ms, first_token_ms, committed, rest_until,
+                prompt_tokens, completion_tokens, total_tokens, created_at, finished_at
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             """,
             (
                 request_id,
@@ -347,6 +376,9 @@ def log_attempt_event(
                 error_kind[:32],
                 _truncate(error or "", 500),
                 max(0, int(duration_ms)),
+                max(0, int(first_token_ms)),
+                1 if committed else 0,
+                epoch_to_db(rest_until),
                 max(0, int(prompt_tokens)),
                 max(0, int(completion_tokens)),
                 max(0, int(total_tokens)),
@@ -371,6 +403,9 @@ def _format_attempt_row(row: dict) -> dict:
         "error": str(row.get("error") or ""),
         "duration_ms": max(0, int(row.get("duration_ms") or 0)),
         "cache_hit": bool(row.get("cache_hit")),
+        "first_token_ms": max(0, int(row.get("first_token_ms") or 0)),
+        "committed": bool(row.get("committed")),
+        "rest_until": db_to_epoch(row.get("rest_until")),
         "prompt_tokens": int(row.get("prompt_tokens") or 0),
         "completion_tokens": int(row.get("completion_tokens") or 0),
         "total_tokens": int(row.get("total_tokens") or 0),
@@ -380,8 +415,16 @@ def _format_attempt_row(row: dict) -> dict:
 
 
 def _normalize_attempt_item(item: dict) -> dict:
-    """兼容历史 / 外部上报仅存于 attempts_json 的逐次明细。"""
+    """兼容历史 / 外部上报仅存于 attempts_json 的逐次明细（保留新字段）。"""
     provider = str(item.get("provider") or "")
+    try:
+        rest_until = float(item.get("rest_until")) if item.get("rest_until") is not None else None
+    except (TypeError, ValueError):
+        rest_until = None
+    try:
+        first_token_ms = max(0, int(item.get("first_token_ms") or 0))
+    except (TypeError, ValueError):
+        first_token_ms = 0
     return {
         "provider": provider,
         "provider_name": str(item.get("provider_name") or "")
@@ -392,6 +435,9 @@ def _normalize_attempt_item(item: dict) -> dict:
         "error": str(item.get("error") or ""),
         "duration_ms": max(0, int(item.get("duration_ms") or 0)),
         "cache_hit": bool(item.get("cache_hit")),
+        "first_token_ms": first_token_ms,
+        "committed": bool(item.get("committed")),
+        "rest_until": rest_until,
         "prompt_tokens": int(item.get("prompt_tokens") or 0),
         "completion_tokens": int(item.get("completion_tokens") or 0),
         "total_tokens": int(item.get("total_tokens") or 0),
@@ -436,8 +482,9 @@ def get_stats(
             """,
             ("调用未完成（服务重启或超时）",),
         )
-        if cursor.rowcount:
-            conn.commit()
+        # 即使没有命中行也要提交：UPDATE 会开启事务并加间隙锁，
+        # 不提交会让后续其它连接的 finish_request 等更新一直等待锁超时。
+        conn.commit()
         # 同理清理异常中断遗留的「调用中」厂商明细
         cursor.execute(
             """
@@ -450,8 +497,7 @@ def get_stats(
             """,
             ("调用未完成（服务重启或超时）",),
         )
-        if cursor.rowcount:
-            conn.commit()
+        conn.commit()
 
         condition, params = where("l")
 
@@ -611,6 +657,7 @@ def get_stats(
             SELECT
                 l.id, l.user_id, u.username, l.api_key_id, k.name AS key_name,
                 l.provider, l.provider_name, l.model, l.status, l.duration_ms,
+                l.first_token_ms, l.stream,
                 l.failover_count, l.prompt_tokens, l.completion_tokens, l.total_tokens,
                 l.error, l.created_at
             FROM usage_logs l
@@ -630,8 +677,8 @@ def get_stats(
             cursor.execute(
                 f"""
                 SELECT request_id, provider, provider_name, model, cache_hit, status,
-                       error_kind, error, duration_ms, prompt_tokens, completion_tokens,
-                       total_tokens, created_at, finished_at
+                       error_kind, error, duration_ms, first_token_ms, committed, rest_until,
+                       prompt_tokens, completion_tokens, total_tokens, created_at, finished_at
                 FROM usage_attempts
                 WHERE request_id IN ({placeholders})
                 ORDER BY id ASC
@@ -665,6 +712,8 @@ def get_stats(
                     "model": row["model"],
                     "status": row["status"],
                     "duration_ms": int(row["duration_ms"] or 0),
+                    "first_token_ms": int(row.get("first_token_ms") or 0),
+                    "stream": bool(row.get("stream")),
                     "failover_count": analysis["failover_by_id"].get(row["id"], 0),
                     "prompt_tokens": int(row["prompt_tokens"] or 0),
                     "completion_tokens": int(row["completion_tokens"] or 0),

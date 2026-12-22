@@ -51,7 +51,9 @@ CREATE TABLE IF NOT EXISTS usage_logs (
     model VARCHAR(128) NOT NULL DEFAULT '' COMMENT '最终命中的模型名称',
     status VARCHAR(16) NOT NULL COMMENT '调用结果：success成功 failed失败',
     duration_ms INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '本次请求总耗时（毫秒）',
+    first_token_ms INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '首 token 延迟（毫秒；仅流式且产生内容时大于 0）',
     failover_count INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '自动切换模型的次数',
+    stream TINYINT(1) NOT NULL DEFAULT 0 COMMENT '是否流式请求：1是 0否',
     attempts_json TEXT NULL COMMENT '各模型尝试明细（JSON 数组）',
     prompt_tokens INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '输入 Token 数',
     completion_tokens INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '输出 Token 数',
@@ -77,6 +79,9 @@ CREATE TABLE IF NOT EXISTS usage_attempts (
     error_kind VARCHAR(32) NOT NULL DEFAULT '' COMMENT '错误类型（quota/auth/rate_limit/server/cooldown/free_expired等）',
     error VARCHAR(500) NOT NULL DEFAULT '' COMMENT '错误信息',
     duration_ms INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '本厂商调用耗时（毫秒）',
+    first_token_ms INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '该候选首 token 延迟（毫秒；仅流式）',
+    committed TINYINT(1) NOT NULL DEFAULT 0 COMMENT '是否为最终对外提交内容的候选（流式提交后不再切换）',
+    rest_until DATETIME NULL DEFAULT NULL COMMENT '本次失败后该候选的冷却截止时间（UTC；无冷却为 NULL）',
     prompt_tokens INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '输入 Token 数',
     completion_tokens INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '输出 Token 数',
     total_tokens INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '总 Token 数',
@@ -115,6 +120,37 @@ CREATE TABLE IF NOT EXISTS claim_tasks (
     PRIMARY KEY (user_id, task_id),
     CONSTRAINT fk_claim_tasks_user FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='免费额度领取任务清单（半自动提醒，每个用户独立记录上次领取时间）';
+
+CREATE TABLE IF NOT EXISTS candidate_health (
+    user_id BIGINT UNSIGNED NOT NULL COMMENT '所属用户ID',
+    candidate_key VARCHAR(200) NOT NULL COMMENT '候选键（provider:model，与 ModelCandidate.key 一致）',
+    provider VARCHAR(32) NOT NULL DEFAULT '' COMMENT '厂商标识',
+    model VARCHAR(128) NOT NULL DEFAULT '' COMMENT '模型名称',
+    rest_until DATETIME NULL DEFAULT NULL COMMENT '冷却截止时间（UTC；NULL 表示未冷却）',
+    rest_reason VARCHAR(32) NOT NULL DEFAULT '' COMMENT '冷却原因（quota/auth/rate_limit/server/timeout/network/bad_response/stream_interrupted）',
+    failure_streak INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '连续进入冷却次数（指数退避用，成功后清零）',
+    fail_count INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '累计失败次数（成功后清零）',
+    last_error_kind VARCHAR(32) NOT NULL DEFAULT '' COMMENT '最近一次失败类型',
+    last_error VARCHAR(500) NOT NULL DEFAULT '' COMMENT '最近一次失败信息（已脱敏截断）',
+    last_attempt_at DATETIME NULL DEFAULT NULL COMMENT '最近一次尝试时间（UTC）',
+    last_success_at DATETIME NULL DEFAULT NULL COMMENT '最近一次成功时间（UTC）',
+    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '最后更新时间（UTC）',
+    PRIMARY KEY (user_id, candidate_key),
+    KEY idx_candidate_health_rest_until (user_id, rest_until),
+    CONSTRAINT fk_candidate_health_user FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='候选冷却与健康状态表（冷却中的模型排在最后，跨进程/重启生效）';
+
+CREATE TABLE IF NOT EXISTS model_catalog (
+    provider VARCHAR(32) NOT NULL COMMENT '厂商标识（* 表示按模型名通配）',
+    model VARCHAR(128) NOT NULL COMMENT '模型名称',
+    context_window INT UNSIGNED NULL DEFAULT NULL COMMENT '上下文窗口（token）',
+    max_output_tokens INT UNSIGNED NULL DEFAULT NULL COMMENT '最大输出 token',
+    input_price_per_mtok DECIMAL(12,6) NULL DEFAULT NULL COMMENT '输入列表价（美元/百万 token；P1 成本核算预留）',
+    output_price_per_mtok DECIMAL(12,6) NULL DEFAULT NULL COMMENT '输出列表价（美元/百万 token；P1 预留）',
+    source VARCHAR(24) NOT NULL DEFAULT 'manual' COMMENT '数据来源：builtin/models.dev/manual',
+    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '最后更新时间（UTC）',
+    PRIMARY KEY (provider, model)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='模型元数据目录（上下文窗口/价格；全局共享，仅由维护脚本或管理员写入）';
 
 CREATE TABLE IF NOT EXISTS router_state (
     user_id BIGINT UNSIGNED NOT NULL COMMENT '所属用户ID（每个用户独立记录成功缓存）',

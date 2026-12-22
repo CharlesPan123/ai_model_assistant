@@ -71,6 +71,22 @@ def server_env(mysql_config, mysql_conn):
                 total_tokens=12,
             )
 
+        def stream_with_options(self, messages: list[ChatMessage], options: dict):
+            received.append((self.candidate.key, [dict(m) for m in messages]))
+            if state["fail_all"] or self.candidate.provider == "zhipu":
+                raise ProviderError("免费额度已用完", status=429, kind="quota")
+            yield {"choices": [{"index": 0, "delta": {"role": "assistant"}}]}
+            yield {
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {"content": f"echo[{self.candidate.model}]: {messages[-1]['content']}"},
+                    }
+                ]
+            }
+            yield {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}
+            yield {"choices": [], "usage": {"prompt_tokens": 5, "completion_tokens": 7, "total_tokens": 12}}
+
     def make_router(candidates: list[ModelCandidate]) -> ModelRouter:
         return ModelRouter(candidates, provider_factory=FakeProvider)
 
@@ -686,3 +702,145 @@ def test_pending_log_updated_to_actual_provider_even_after_stale_conn(
     stats = usage.get_stats(mysql_conn, user_id=user["id"])
     assert stats["totals"]["requests"] == 2
     assert stats["totals"]["failed"] == 1
+
+
+def _post_sse(url: str, body: dict, headers: dict):
+    request = urllib.request.Request(
+        url,
+        data=json.dumps(body).encode("utf-8"),
+        headers={"Content-Type": "application/json", **headers},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=10) as response:
+            return response.status, dict(response.headers), response.read().decode("utf-8")
+    except urllib.error.HTTPError as exc:
+        return exc.code, dict(exc.headers), exc.read().decode("utf-8")
+
+
+def _parse_sse(raw: str) -> list[object]:
+    events: list[object] = []
+    for block in raw.split("\n\n"):
+        block = block.strip()
+        if not block:
+            continue
+        if block.startswith(":"):
+            events.append(block)
+            continue
+        for line in block.splitlines():
+            if line.startswith("data: "):
+                data = line[len("data: ") :]
+                events.append(data if data == "[DONE]" else json.loads(data))
+    return events
+
+
+def test_streaming_chat_sse_failover_and_logging(server_env) -> None:
+    base_url, state, received = server_env
+    admin = HttpClient(base_url)
+    admin.request("POST", "/api/auth/register", {"username": "alice", "password": "secret123"})
+    configure_provider(admin, "zhipu", {"api_key": "k1", "models": "glm-4-flash"})
+    configure_provider(admin, "groq", {"api_key": "k2", "models": "llama-free"})
+    status, _, key_payload = admin.request("POST", "/api/keys", {"name": "sse"})
+    assert status == 201
+    headers = {"Authorization": f"Bearer {key_payload['key']}"}
+
+    body = {
+        "model": "auto",
+        "messages": [{"role": "user", "content": "你好"}],
+        "stream": True,
+        "stream_options": {"include_usage": True},
+    }
+    status, response_headers, raw = _post_sse(
+        base_url + "/v1/chat/completions", body, headers
+    )
+    assert status == 200
+    assert response_headers.get("Content-Type", "").startswith("text/event-stream")
+    assert response_headers.get("Cache-Control") == "no-cache, no-transform"
+    assert response_headers.get("X-Accel-Buffering") == "no"
+    assert not raw.lstrip().startswith("{")
+
+    events = _parse_sse(raw)
+    assert events[-1] == "[DONE]"
+    assert events.count("[DONE]") == 1
+    chunks = [event for event in events if isinstance(event, dict)]
+    assert chunks and all(chunk["object"] == "chat.completion.chunk" for chunk in chunks)
+    assert len({chunk["id"] for chunk in chunks}) == 1
+    assert all(chunk["provider"] == "groq" and chunk["model"] == "llama-free" for chunk in chunks)
+    texts = "".join(
+        choice["delta"].get("content", "")
+        for chunk in chunks
+        for choice in chunk.get("choices", [])
+    )
+    assert texts == "echo[llama-free]: 你好"
+    # usage 尾块因客户端 include_usage=true 被转发
+    assert chunks[-1]["choices"] == []
+    assert chunks[-1]["usage"]["total_tokens"] == 12
+    # 上游 zhipu 在提交前失败（quota），无感切换到 groq
+    assert [key for key, _ in received] == ["zhipu:glm-4-flash", "groq:llama-free"]
+
+    status, _, stats = admin.request("GET", "/api/stats")
+    assert status == 200
+    latest = stats["recent"][0]
+    assert latest["status"] == "success"
+    assert latest["provider"] == "groq"
+    assert latest["stream"] is True
+    assert latest["first_token_ms"] >= 0
+    assert [a["status"] for a in latest["attempts"]] == ["error", "success"]
+    assert latest["attempts"][0]["error_kind"] == "quota"
+    assert latest["attempts"][0]["committed"] is False
+    assert latest["attempts"][0]["rest_until"] is None
+    assert latest["attempts"][1]["committed"] is True
+    assert latest["attempts"][1]["first_token_ms"] >= 0
+
+    # 未请求 include_usage：不转发 usage 尾块，但日志仍记录 token
+    received.clear()
+    body2 = {
+        "model": "auto",
+        "messages": [{"role": "user", "content": "再来一次"}],
+        "stream": True,
+    }
+    status, _, raw2 = _post_sse(base_url + "/v1/chat/completions", body2, headers)
+    assert status == 200
+    events2 = _parse_sse(raw2)
+    chunks2 = [event for event in events2 if isinstance(event, dict)]
+    assert all("usage" not in chunk for chunk in chunks2)
+    assert events2[-1] == "[DONE]"
+    # 第二次命中缓存中的 groq，没有再调用 zhipu
+    assert [key for key, _ in received] == ["groq:llama-free"]
+    _, _, stats = admin.request("GET", "/api/stats")
+    assert stats["recent"][0]["total_tokens"] == 12
+    assert stats["recent"][0]["stream"] is True
+
+    # stream 非 bool 视为非流式：返回普通 JSON，结构保持不变
+    status, plain_headers, plain = admin.request(
+        "POST",
+        "/v1/chat/completions",
+        {
+            "messages": [{"role": "user", "content": "普通"}],
+            "stream": "false",
+        },
+        headers,
+    )
+    assert status == 200
+    assert plain_headers.get("Content-Type", "").startswith("application/json")
+    assert plain["object"] == "chat.completion"
+    assert plain["provider"] == "groq"
+    _, _, stats = admin.request("GET", "/api/stats")
+    assert stats["recent"][0]["stream"] is False
+
+    # 提交前全部失败：尚未发送 SSE 头，返回 JSON 503
+    state["fail_all"] = True
+    status, fail_headers, fail_raw = _post_sse(
+        base_url + "/v1/chat/completions",
+        {"messages": [{"role": "user", "content": "失败"}], "stream": True},
+        headers,
+    )
+    assert status == 503
+    assert fail_headers.get("Content-Type", "").startswith("application/json")
+    payload = json.loads(fail_raw)
+    assert payload["error"]["code"] == "all_models_exhausted"
+    assert len(payload["attempts"]) == 2
+    _, _, stats = admin.request("GET", "/api/stats")
+    latest = stats["recent"][0]
+    assert latest["status"] == "failed" and latest["stream"] is True
+    assert all(a["status"] == "error" for a in latest["attempts"])

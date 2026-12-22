@@ -26,15 +26,25 @@ function toggleAttempts(id) {
   expandedAttemptIds.value = next
 }
 
-// 折叠态摘要：只统计成功与失败次数（跳过/调用中不计入，避免误导）
+// 折叠态摘要：只统计成功与失败次数（跳过/调用中不计入，避免误导），并汇总跳过原因
 function attemptSummary(item) {
   let success = 0
   let failed = 0
+  let skipped = 0
+  const skipReasons = {}
   for (const attempt of item.attempts || []) {
     if (attempt.status === 'success') success += 1
     else if (attempt.status === 'error') failed += 1
+    else if (attempt.status === 'skipped') {
+      skipped += 1
+      const reason = attempt.error_kind || 'other'
+      skipReasons[reason] = (skipReasons[reason] || 0) + 1
+    }
   }
-  return { success, failed }
+  const skipText = Object.entries(skipReasons)
+    .map(([kind, count]) => `${attemptReasonLabel(kind)}×${count}`)
+    .join('、')
+  return { success, failed, skipped, skipText }
 }
 
 async function load({ silent = false } = {}) {
@@ -102,6 +112,26 @@ const callStatusLabel = (status) =>
   ({ success: '成功', failed: '失败', pending: '进行中' })[status] || status || '—'
 const callStatusClass = (status) =>
   ({ success: 'badge-green', failed: 'badge-red', pending: 'badge-orange' })[status] || 'badge-gray'
+
+// 尝试失败/跳过原因的可读文案；跳过细分 cooldown / free_expired / context_overflow / busy
+const attemptReasonLabels = {
+  cooldown: '冷却中',
+  free_expired: '免费期已过',
+  context_overflow: '上下文超窗',
+  busy: '并发已满',
+  quota: '免费额度耗尽',
+  auth: '鉴权失败',
+  rate_limit: '触发限流',
+  server: '上游服务错误',
+  timeout: '请求超时',
+  network: '网络错误',
+  bad_response: '响应异常',
+  stream_interrupted: '流式中断',
+  invalid_request: '请求参数错误',
+  content_filter: '内容审核拦截',
+  unsupported: '不支持流式',
+}
+const attemptReasonLabel = (kind) => attemptReasonLabels[kind] || kind || '—'
 </script>
 
 <template>
@@ -288,8 +318,14 @@ const callStatusClass = (status) =>
                 <span :class="['badge', callStatusClass(item.status)]">
                   {{ callStatusLabel(item.status) }}
                 </span>
+                <span v-if="item.stream" class="badge badge-blue">流式</span>
               </td>
-              <td class="nowrap-cell">{{ item.status === 'pending' ? '—' : formatDuration(item.duration_ms) }}</td>
+              <td class="nowrap-cell">
+                {{ item.status === 'pending' ? '—' : formatDuration(item.duration_ms) }}
+                <div v-if="item.stream" class="muted">
+                  首 token {{ item.first_token_ms ? formatDuration(item.first_token_ms) : '—' }}
+                </div>
+              </td>
               <td>{{ formatNumber(item.failover_count) }}</td>
               <td class="attempts-cell">
                 <template v-if="item.attempts && item.attempts.length">
@@ -307,8 +343,15 @@ const callStatusClass = (status) =>
                     <span v-if="attemptSummary(item).failed" class="badge badge-red">
                       失败 {{ attemptSummary(item).failed }}
                     </span>
-                    <span v-if="!attemptSummary(item).success && !attemptSummary(item).failed" class="muted">
-                      均跳过/调用中
+                    <span
+                      v-if="attemptSummary(item).skipped"
+                      class="badge badge-gray"
+                      :title="attemptSummary(item).skipText"
+                    >
+                      跳过 {{ attemptSummary(item).skipped }}
+                    </span>
+                    <span v-if="!attemptSummary(item).success && !attemptSummary(item).failed && !attemptSummary(item).skipped" class="muted">
+                      调用中
                     </span>
                   </button>
                   <div v-if="expandedAttemptIds.has(item.id)" class="attempts-detail">
@@ -316,10 +359,24 @@ const callStatusClass = (status) =>
                       <span class="attempt-index">{{ index + 1 }}</span>
                       <span :class="['badge', attemptStatusClass(attempt.status)]">{{ attemptStatusLabel(attempt.status) }}</span>
                       <span v-if="attempt.cache_hit" class="badge badge-blue">缓存命中</span>
+                      <span
+                        v-if="item.stream"
+                        :class="['badge', attempt.committed ? 'badge-blue' : 'badge-gray']"
+                      >
+                        {{ attempt.committed ? '已提交' : '未提交' }}
+                      </span>
                       <span class="attempt-provider">{{ attempt.provider_name || attempt.provider || '—' }}</span>
                       <code class="muted-code">{{ attempt.model || '—' }}</code>
                       <span class="muted">{{ attempt.status === 'calling' ? '调用中' : formatDuration(attempt.duration_ms) }}</span>
-                      <span v-if="attempt.error_kind" class="muted" :title="attempt.error || ''">（{{ attempt.error_kind }}）</span>
+                      <span v-if="item.stream" class="muted">
+                        首 token {{ attempt.first_token_ms ? formatDuration(attempt.first_token_ms) : '—' }}
+                      </span>
+                      <span v-if="attempt.rest_until" class="muted">
+                        冷却至 {{ formatDateTime(attempt.rest_until) }}
+                      </span>
+                      <span v-if="attempt.error_kind" class="muted" :title="attempt.error || ''">
+                        （{{ attemptReasonLabel(attempt.error_kind) }}）
+                      </span>
                       <span v-if="attempt.total_tokens" class="muted">Token：输入 {{ formatNumber(attempt.prompt_tokens) }} · 输出 {{ formatNumber(attempt.completion_tokens) }} · 总计 {{ formatNumber(attempt.total_tokens) }}</span>
                     </div>
                   </div>

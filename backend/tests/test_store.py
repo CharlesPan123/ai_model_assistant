@@ -434,3 +434,91 @@ def test_attempt_details_are_stored_in_realtime_with_cache_hit(mysql_conn) -> No
     assert attempts[1]["total_tokens"] == 30
     assert attempts[1]["cache_hit"] is True
     assert attempts[1]["finished_at"] is not None
+
+
+def test_p0_usage_fields_and_health_persistence_roundtrip(mysql_config, mysql_conn) -> None:
+    from ai_model_assistant.candidate_health import HealthStore
+    from ai_model_assistant.error_policy import policy_for_kind
+
+    user = auth.register_user(mysql_conn, "alice", "secret123")
+    key, _ = api_keys.create_key(mysql_conn, user["id"], "p0")
+    request_id = usage.start_request(
+        mysql_conn, user_id=user["id"], api_key_id=key["id"], stream=True
+    )
+    attempt_id = usage.start_attempt(
+        mysql_conn, request_id=request_id, provider="zhipu", provider_name="Z", model="m"
+    )
+    usage.finish_attempt(
+        mysql_conn,
+        attempt_id,
+        status="error",
+        error_kind="quota",
+        error="quota exceeded",
+        duration_ms=100,
+        first_token_ms=0,
+        committed=False,
+        rest_until=1_700_000_000,
+    )
+    usage.log_attempt_event(
+        mysql_conn,
+        request_id=request_id,
+        provider="groq",
+        provider_name="G",
+        model="m2",
+        status="success",
+        duration_ms=50,
+        first_token_ms=20,
+        committed=True,
+        prompt_tokens=1,
+        completion_tokens=2,
+        total_tokens=3,
+    )
+    usage.finish_request(
+        mysql_conn,
+        request_id,
+        provider="groq",
+        provider_name="G",
+        model="m2",
+        status="success",
+        duration_ms=150,
+        failover_count=1,
+        attempts=[],
+        prompt_tokens=1,
+        completion_tokens=2,
+        total_tokens=3,
+        stream=True,
+        first_token_ms=20,
+    )
+    stats = usage.get_stats(mysql_conn, user_id=user["id"])
+    recent = stats["recent"][0]
+    assert recent["stream"] is True
+    assert recent["first_token_ms"] == 20
+    first, second = recent["attempts"]
+    assert first["rest_until"] == pytest.approx(1_700_000_000, abs=0.01)
+    assert first["committed"] is False
+    assert first["first_token_ms"] == 0
+    assert second["committed"] is True
+    assert second["first_token_ms"] == 20
+    assert second["rest_until"] is None
+
+    store = HealthStore(mysql_config)
+    quota = policy_for_kind("quota")
+    store.record_failure(
+        mysql_conn, user_id=user["id"], key="zhipu:m", policy=quota, error="quota exceeded", now=1000.0
+    )
+    assert store.describe(user["id"], "zhipu:m").rest_until == 2800.0
+    fresh = HealthStore(mysql_config)
+    fresh.load(mysql_conn, user["id"])
+    restored = fresh.describe(user["id"], "zhipu:m")
+    assert restored.rest_until == pytest.approx(2800.0, abs=0.01)
+    assert restored.rest_reason == "quota"
+    assert restored.failure_streak == 1
+
+    store.record_success(mysql_conn, user_id=user["id"], key="zhipu:m", now=1500.0)
+    fresh2 = HealthStore(mysql_config)
+    fresh2.load(mysql_conn, user["id"])
+    cleared = fresh2.describe(user["id"], "zhipu:m")
+    assert cleared.rest_until is None
+    assert cleared.failure_streak == 0
+    assert cleared.fail_count == 0
+    assert cleared.last_success_at == pytest.approx(1500.0, abs=0.01)
