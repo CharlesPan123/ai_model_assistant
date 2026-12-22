@@ -155,7 +155,8 @@ CREATE TABLE IF NOT EXISTS model_catalog (
 CREATE TABLE IF NOT EXISTS router_state (
     user_id BIGINT UNSIGNED NOT NULL COMMENT '所属用户ID（每个用户独立记录成功缓存）',
     preferred_key VARCHAR(128) NOT NULL DEFAULT '' COMMENT '最近一次成功返回的候选 key（厂商:模型），下次请求优先复用',
+    image_preferred_key VARCHAR(128) NOT NULL DEFAULT '' COMMENT '最近一次成功生图的候选 key（厂商:模型），与聊天缓存分开、下次生图优先复用',
     updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '最后更新时间（UTC）',
     PRIMARY KEY (user_id),
     CONSTRAINT fk_router_state_user FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='路由器成功缓存表（跨进程/重启保留上次成功的厂商模型，避免每次从旧模型重试）';
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='路由器成功缓存表（聊天与生图分别记录上次成功的厂商模型，跨进程/重启保留，避免每次从旧模型重试）';

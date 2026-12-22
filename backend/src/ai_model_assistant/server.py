@@ -132,15 +132,21 @@ class AppContext:
         candidates = provider_configs.load_candidates(conn, user_id)
         signature = router_signature(candidates)
         # 每次请求都从持久化缓存读取成功候选，使跨进程/重启生效；读取失败降级为 None，由内存兜底。
+        # 聊天与生图各自读取、各自缓存，互不影响。
         stored = router_state.load_preferred(conn, user_id)
+        stored_image = router_state.load_image_preferred(conn, user_id)
         with self._router_lock:
             router = self._routers.get(user_id)
             memory = router.preferred_key if router is not None else None
+            memory_image = router.image_preferred_key if router is not None else None
             if router is None or getattr(router, "signature", None) != signature:
                 router = self.router_factory(candidates)
                 self._routers[user_id] = router
             # 同步仍有效的成功缓存：持久化值优先，失效时回退内存值；配置变更导致失效则清空
             router.set_preferred_key(_preferred_for(candidates, stored, memory))
+            router.set_image_preferred_key(
+                _preferred_for(candidates, stored_image, memory_image)
+            )
             self._attach_runtime(conn, user_id, router)
             return router
 
@@ -149,15 +155,21 @@ class AppContext:
         with self._router_lock:
             old_router = self._routers.get(user_id)
             memory = old_router.preferred_key if old_router is not None else None
+            memory_image = old_router.image_preferred_key if old_router is not None else None
             candidates = provider_configs.load_candidates(conn, user_id)
             stored = router_state.load_preferred(conn, user_id)
+            stored_image = router_state.load_image_preferred(conn, user_id)
             router = self.router_factory(candidates)
-            # 停用/删除缓存厂商时 _preferred_for 会剔除失效 key，set_preferred_key 再兜底清空
+            # 停用/删除缓存厂商时 _preferred_for 会剔除失效 key，set_*_preferred_key 再兜底清空
             effective = _preferred_for(candidates, stored, memory)
+            effective_image = _preferred_for(candidates, stored_image, memory_image)
             router.set_preferred_key(effective)
-            # 厂商停用/模型删除导致缓存失效：同步删除持久化缓存，避免下次请求又读回旧值
+            router.set_image_preferred_key(effective_image)
+            # 厂商停用/模型删除导致缓存失效：只删除对应列的持久化缓存，另一类缓存保留
             if effective is None and stored is not None:
                 router_state.clear_preferred(conn, self.db_config, user_id)
+            if effective_image is None and stored_image is not None:
+                router_state.clear_image_preferred(conn, self.db_config, user_id)
             self._attach_runtime(conn, user_id, router)
             self._routers[user_id] = router
             return router
@@ -515,15 +527,28 @@ def _sync_preferred_safely(
     db_config: DatabaseConfig,
     user_id: int,
     preferred_key: str | None,
+    *,
+    image: bool = False,
 ) -> None:
-    """把内存成功缓存同步到持久化：有值写入，无值删除；失败只留痕，不影响主链路。"""
-    if preferred_key:
-        saved = router_state.save_preferred(conn, db_config, user_id, preferred_key)
+    """把内存成功缓存同步到持久化：有值写入，无值清空；失败只留痕，不影响主链路。
+
+    聊天与生图缓存分别落到 router_state 的不同列，清空时也互不影响。
+    """
+    if image:
+        save = router_state.save_image_preferred
+        clear = router_state.clear_image_preferred
+        label = "生图"
     else:
-        saved = router_state.clear_preferred(conn, db_config, user_id)
+        save = router_state.save_preferred
+        clear = router_state.clear_preferred
+        label = "聊天"
+    if preferred_key:
+        saved = save(conn, db_config, user_id, preferred_key)
+    else:
+        saved = clear(conn, db_config, user_id)
     if not saved:
         print(
-            f"[router_state] 同步成功缓存失败 user={user_id} preferred={preferred_key}",
+            f"[router_state] 同步{label}成功缓存失败 user={user_id} preferred={preferred_key}",
             flush=True,
         )
 
@@ -1489,14 +1514,24 @@ def make_handler(app: AppContext) -> type[BaseHTTPRequestHandler]:
                 )
                 return
             finally:
-                # 把内存中的成功缓存同步到持久化：成功则写入，失败已清缓存则删除。
+                # 把内存中的成功缓存同步到持久化：成功则写入，失败已清缓存则清空。
+                # 聊天与生图分别同步各自的缓存列，互不覆盖。
                 # router_state 内部已做连接重试与失败降级，这里不影响主链路。
-                _sync_preferred_safely(
-                    conn,
-                    self.context.db_config,
-                    record["user_id"],
-                    router.preferred_key,
-                )
+                if is_image:
+                    _sync_preferred_safely(
+                        conn,
+                        self.context.db_config,
+                        record["user_id"],
+                        router.image_preferred_key,
+                        image=True,
+                    )
+                else:
+                    _sync_preferred_safely(
+                        conn,
+                        self.context.db_config,
+                        record["user_id"],
+                        router.preferred_key,
+                    )
 
             _touch_last_used_safely(conn, self.context.db_config, record["id"])
             if result.failed:

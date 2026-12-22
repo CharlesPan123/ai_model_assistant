@@ -201,6 +201,18 @@ def _migrate_p0_columns(cursor) -> None:
     )
 
 
+def _migrate_router_state(cursor) -> None:
+    """兼容旧库：聊天与生图成功缓存分开持久化（幂等）。"""
+    _ensure_column(
+        cursor,
+        "router_state",
+        "image_preferred_key",
+        "ALTER TABLE router_state ADD COLUMN image_preferred_key VARCHAR(128) NOT NULL DEFAULT '' "
+        "COMMENT '最近一次成功生图的候选 key（厂商:模型），与聊天缓存分开、下次生图优先复用' "
+        "AFTER preferred_key",
+    )
+
+
 def init_db(config: DatabaseConfig | None = None) -> None:
     """创建数据库（如不存在）并初始化全部表结构（幂等）。"""
     cfg = config or DatabaseConfig.from_env()
@@ -228,6 +240,7 @@ def init_db(config: DatabaseConfig | None = None) -> None:
             _migrate_provider_configs(cursor)
             _migrate_provider_billing_type(cursor)
             _migrate_p0_columns(cursor)
+            _migrate_router_state(cursor)
     finally:
         connection.close()
 

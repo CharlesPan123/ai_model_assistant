@@ -397,6 +397,7 @@ class LanePool:
 - `RequestRejectedError`（放 `error_policy.py` 或 `model_router.py`）：携带 `policy`、`attempts`、`failover_count`。`server._post_chat` 捕获它 → 记录 `log_call(status="failed", ...)` → `_send_openai_error(policy.client_http_status, policy.message, "invalid_request_error", policy.kind, attempts=...)`（如 `context_length_exceeded`）。
 - 上下文超长：`policy.kind == "context_overflow"` 且仍有后续候选 → 不冷却、继续；如果循环结束全部失败且**没有**任何候选成功，且所有失败均为 `context_overflow`/被跳过 → 抛 `RequestRejectedError`（400）。实现上：循环中记录 `saw_overflow`；结束时若 `saw_overflow` 且没有"实质失败"（网络/冷却/额度等）则按 400 返回，否则维持 503 `all_models_exhausted`。
 - 图片路由 `route_image()`：模型是否支持生图由厂商决定，不再区分 chat / image 两类候选（旧配置的 `image:` 前缀仅做兼容剥离）。按路由计划（免费期 → 生图冷却 → 独立生图成功缓存优先）逐个模型调用生图接口，任何失败都切换到下一个模型；无生图冷却的候选继续尝试，`image_unsupported` 冷却中的候选不再探测。
+- 聊天与生图成功缓存分开持久化到 `router_state.preferred_key` / `router_state.image_preferred_key`：读取、写入、清除均按列独立操作，跨进程/重启各自恢复；生图缓存模型不可用时清除生图缓存并在本次请求内切换其他模型，不影响聊天缓存，反之亦然。
 
 ---
 
@@ -551,6 +552,7 @@ def _migrate_p0_columns(cursor) -> None:
 - `get_stats` 的 `recent[].attempts` 自动带上新字段（来自 `usage_attempts`，旧数据回落 `attempts_json`）。
 - 失败请求（`RequestRejectedError` / `AllModelsExhaustedError`）同样写入最后尝试的 `provider` / `provider_name` / `model`（`usage.last_attempt_target`），`recent` 读取时也会在旧日志字段为空时用逐次明细回填，便于看出切换经过的模型。
 - `get_stats` 支持最近调用记录分页（`recent_page` / `recent_page_size`，默认每页 5 条），返回 `recent_total` / `recent_page` / `recent_page_size` / `recent_total_pages`；`/api/stats` 对应查询参数 `recent_page` / `recent_page_size`。
+- `router_state` 增加 `image_preferred_key` 列（幂等迁移），`router_state.py` 增加 `load_image_preferred` / `save_image_preferred` / `clear_image_preferred`；`clear_preferred` 改为只清空 `preferred_key` 列，避免清除聊天缓存时误删生图缓存。
 
 ### 7.2 `server.py`
 
@@ -637,5 +639,5 @@ def _migrate_p0_columns(cursor) -> None:
 - `HealthStore` / `LanePool` 以进程内为准 + MySQL 写穿；多 worker 部署下并发通道不是全局严格限流（冷却因为写穿 DB 且启动加载，基本可用）。需要严格全局并发时再引入共享租约。
 - token 估算为启发式，非精确 tokenizer；窗口数值需人工维护（后续可接 models.dev 快照脚本）。
 - 流式仅覆盖 OpenAI Chat Completions 入口；Anthropic `/v1/messages`、OpenAI Responses 入口与出站协议转换留待 P1（`StreamRelay` 的"有意义 chunk"判定与提交点状态机可复用）。
-- 不做路由组/策略/会话亲和；`preferred_key` 仍是每用户全局成功缓存（现有行为）。
+- 不做路由组/策略/会话亲和；`preferred_key`（聊天）与 `image_preferred_key`（生图）分别是每用户独立的全局成功缓存，两者分开。
 - 客户端断开后的上游连接依赖垃圾回收关闭 `HTTPResponse`，实现时应在 `finally` 显式 `close()` 迭代器/响应，避免占用厂商并发名额。

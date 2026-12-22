@@ -350,11 +350,17 @@ def test_keys_chat_failover_context_and_stats(server_env) -> None:
     assert status == 401 and payload["error"]["code"] == "invalid_api_key"
 
 
-def test_image_intent_discovers_capability_and_fails_over(server_env) -> None:
+def test_image_intent_discovers_capability_and_fails_over(server_env, mysql_conn) -> None:
     """生图能力由厂商决定：无需 image: 标记，按顺序逐个模型尝试，生成不了自动换下一个。"""
+    from ai_model_assistant import router_state
+
     base_url, _, received = server_env
     admin = HttpClient(base_url)
-    admin.request("POST", "/api/auth/register", {"username": "alice", "password": "secret123"})
+    status, _, registered = admin.request(
+        "POST", "/api/auth/register", {"username": "alice", "password": "secret123"}
+    )
+    assert status == 201
+    user_id = registered["user"]["id"]
     configure_provider(admin, "zhipu", {"api_key": "k1", "models": "glm-4-flash"})
     configure_provider(admin, "groq", {"api_key": "k2", "models": "llama-free"})
 
@@ -377,6 +383,9 @@ def test_image_intent_discovers_capability_and_fails_over(server_env) -> None:
     )
     # zhipu 被厂商判定不支持生图 → 自动切换 groq
     assert [key for key, _ in received] == ["zhipu:glm-4-flash", "groq:llama-free"]
+    # 生图成功缓存单独落库，不写入聊天成功缓存
+    assert router_state.load_image_preferred(mysql_conn, user_id) == "groq:llama-free"
+    assert router_state.load_preferred(mysql_conn, user_id) is None
 
     status, _, providers = admin.request("GET", "/api/providers")
     assert status == 200
@@ -393,6 +402,17 @@ def test_image_intent_discovers_capability_and_fails_over(server_env) -> None:
         ("glm-4-flash", "error", "image_unsupported"),
         ("llama-free", "success", ""),
     ]
+
+    # 后续生图直接命中生图缓存 groq，不再从 zhipu 重试
+    received.clear()
+    status, _, payload = admin.request(
+        "POST",
+        "/v1/chat/completions",
+        {"messages": [{"role": "user", "content": "画一只小狗"}]},
+        headers,
+    )
+    assert status == 200 and payload["model"] == "llama-free"
+    assert [key for key, _ in received] == ["groq:llama-free"]
 
 
 def test_image_intent_all_models_unavailable_returns_503(server_env) -> None:

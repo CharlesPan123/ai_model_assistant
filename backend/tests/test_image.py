@@ -187,6 +187,34 @@ def test_image_prefers_last_successful_model():
     assert second.model == "b"
 
 
+def test_image_cache_is_separate_and_switches_when_cached_model_unavailable():
+    """聊天 / 生图缓存互不干扰；生图缓存模型不可用时清缓存并切换下一个模型。"""
+    scripts: dict[str, object] = {}
+    router, calls = make_image_router("a,b,c", scripts)
+    router.set_preferred_key("siliconflow:c")
+    router.set_image_preferred_key("siliconflow:a")
+
+    first = router.route_image([{"role": "user", "content": "画一只猫"}])
+    assert calls == ["a"]
+    assert first.model == "a"
+    assert router.image_preferred_key == "siliconflow:a"
+    assert router.preferred_key == "siliconflow:c"
+
+    # 缓存的生图模型不可用 → 本次自动切换并更新生图缓存，聊天缓存保持不变
+    scripts["a"] = ProviderError("额度用完", status=429, kind="quota")
+    calls.clear()
+    second = router.route_image([{"role": "user", "content": "画一只狗"}])
+    assert calls == ["a", "b"]
+    assert second.model == "b"
+    assert [a["error_kind"] for a in second.attempts] == ["quota", ""]
+    assert router.image_preferred_key == "siliconflow:b"
+    assert router.preferred_key == "siliconflow:c"
+
+    # 失效 key 不会进入生图缓存
+    router.set_image_preferred_key("siliconflow:missing")
+    assert router.image_preferred_key is None
+
+
 def test_image_unsupported_cools_down_only_for_image_endpoint():
     now = [1000.0]
     clock = lambda: now[0]  # noqa: E731

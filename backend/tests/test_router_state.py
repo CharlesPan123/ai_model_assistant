@@ -174,8 +174,8 @@ def _ensure_user(conn) -> int:
     return int(user_id)
 
 
-def test_clear_preferred_deletes_row() -> None:
-    """厂商停用导致缓存失效时删除整行（无需 MySQL）。"""
+def test_clear_preferred_clears_only_chat_column() -> None:
+    """清除聊天缓存只清空 preferred_key，不影响同一行的生图缓存（无需 MySQL）。"""
 
     class FakeCursor:
         def __enter__(self):
@@ -185,20 +185,21 @@ def test_clear_preferred_deletes_row() -> None:
             return False
 
         def execute(self, sql, params):
-            assert sql.strip().startswith("DELETE FROM router_state")
+            assert sql.strip().startswith("UPDATE router_state SET preferred_key = ''")
+            assert "image_preferred_key" not in sql
             assert params == (5,)
 
     class FakeConn:
-        def __init__(self):
+        def __init__(self) -> None:
             self.committed = False
 
         def cursor(self):
             return FakeCursor()
 
-        def commit(self):
+        def commit(self) -> None:
             self.committed = True
 
-        def rollback(self):
+        def rollback(self) -> None:
             pass
 
     conn = FakeConn()
@@ -207,7 +208,7 @@ def test_clear_preferred_deletes_row() -> None:
 
 
 def test_clear_preferred_roundtrip(mysql_conn, mysql_config) -> None:
-    """写入缓存后删除，另一连接读不到，确认失败清缓存会跨进程生效。"""
+    """写入缓存后清除，另一连接读不到，确认失败清缓存会跨进程生效。"""
     import pymysql
 
     user_id = _ensure_user(mysql_conn)
@@ -226,3 +227,72 @@ def test_clear_preferred_roundtrip(mysql_conn, mysql_config) -> None:
         assert router_state.load_preferred(other, user_id) is None
     finally:
         other.close()
+
+
+def test_chat_and_image_preferred_are_separate(mysql_conn, mysql_config) -> None:
+    """聊天与生图成功缓存分开读写、分开清除，互不覆盖。"""
+    user_id = _ensure_user(mysql_conn)
+    assert router_state.save_preferred(mysql_conn, mysql_config, user_id, "zhipu:glm-4-flash")
+    assert router_state.save_image_preferred(
+        mysql_conn, mysql_config, user_id, "groq:llama-free"
+    )
+    assert router_state.load_preferred(mysql_conn, user_id) == "zhipu:glm-4-flash"
+    assert router_state.load_image_preferred(mysql_conn, user_id) == "groq:llama-free"
+
+    # 更新生图缓存不影响聊天缓存
+    assert router_state.save_image_preferred(
+        mysql_conn, mysql_config, user_id, "siliconflow:picture"
+    )
+    assert router_state.load_preferred(mysql_conn, user_id) == "zhipu:glm-4-flash"
+    assert router_state.load_image_preferred(mysql_conn, user_id) == "siliconflow:picture"
+
+    # 清除聊天缓存不影响生图缓存
+    assert router_state.clear_preferred(mysql_conn, mysql_config, user_id) is True
+    assert router_state.load_preferred(mysql_conn, user_id) is None
+    assert router_state.load_image_preferred(mysql_conn, user_id) == "siliconflow:picture"
+
+    # 清除生图缓存后不影响重新写入的聊天缓存
+    assert router_state.save_preferred(mysql_conn, mysql_config, user_id, "zhipu:glm-4-flash")
+    assert router_state.clear_image_preferred(mysql_conn, mysql_config, user_id) is True
+    assert router_state.load_image_preferred(mysql_conn, user_id) is None
+    assert router_state.load_preferred(mysql_conn, user_id) == "zhipu:glm-4-flash"
+
+
+def test_load_image_preferred_degrades_on_error() -> None:
+    class BrokenConn:
+        def cursor(self):
+            raise RuntimeError("db down")
+
+    assert router_state.load_image_preferred(BrokenConn(), 1) is None  # type: ignore[arg-type]
+
+
+def test_get_router_restores_chat_and_image_caches_separately(mysql_conn, mysql_config) -> None:
+    """AppContext 重建路由器时分别恢复聊天 / 生图成功缓存，失效时只清对应缓存。"""
+    from ai_model_assistant import auth, provider_configs
+    from ai_model_assistant.server import AppContext
+
+    user = auth.register_user(mysql_conn, "cache_user", "secret123")
+    actor = {"id": user["id"]}
+    provider_configs.upsert_config(
+        mysql_conn, "zhipu", actor, {"api_key": "k1", "models": "glm-4-flash"}
+    )
+    provider_configs.upsert_config(
+        mysql_conn, "groq", actor, {"api_key": "k2", "models": "llama-free"}
+    )
+    router_state.save_preferred(mysql_conn, mysql_config, user["id"], "zhipu:glm-4-flash")
+    router_state.save_image_preferred(
+        mysql_conn, mysql_config, user["id"], "groq:llama-free"
+    )
+
+    app = AppContext(db_config=mysql_config)
+    router = app.get_router(mysql_conn, user["id"])
+    assert router.preferred_key == "zhipu:glm-4-flash"
+    assert router.image_preferred_key == "groq:llama-free"
+
+    # 聊天缓存对应的模型失效时，只清聊天缓存，生图缓存保留
+    router_state.save_preferred(mysql_conn, mysql_config, user["id"], "missing:model")
+    reloaded = AppContext(db_config=mysql_config).reload_router(mysql_conn, user["id"])
+    assert reloaded.preferred_key is None
+    assert reloaded.image_preferred_key == "groq:llama-free"
+    assert router_state.load_preferred(mysql_conn, user["id"]) is None
+    assert router_state.load_image_preferred(mysql_conn, user["id"]) == "groq:llama-free"

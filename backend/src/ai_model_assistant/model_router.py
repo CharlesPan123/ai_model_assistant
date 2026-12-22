@@ -316,6 +316,14 @@ class ModelRouter:
         with self._lock:
             return self._image_preferred_key
 
+    def set_image_preferred_key(self, key: str | None) -> None:
+        """设置生图成功缓存；key 不在可用候选（如厂商被停用/模型删除）时自动清空。"""
+        with self._lock:
+            if key and any(candidate.key == key for candidate in self._candidates):
+                self._image_preferred_key = key
+            else:
+                self._image_preferred_key = None
+
     def _set_image_preferred(self, key: str) -> None:
         with self._lock:
             self._image_preferred_key = key
