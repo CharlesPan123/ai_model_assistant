@@ -2,6 +2,7 @@
 import { computed, onMounted, reactive, ref } from 'vue'
 import { api } from '../api.js'
 import { formatDateTime, toLocalIsoString } from '../utils/format.js'
+import { parseConfiguredModels, summarizeModelSpecs } from '../utils/modelSpecs.js'
 
 const providers = ref([])
 const loading = ref(true)
@@ -15,10 +16,12 @@ const editError = ref('')
 
 // 自动拉取模型列表相关的状态
 const fetchingModels = ref(false)
+const fetchError = ref('')
 const fetchNotice = ref('')
 const fetchedModels = ref([]) // 每项：{ id, billing_type, billing_label, auto, selected }
 const fetchedProvider = ref('')
 const fetchedAutoBilling = ref(false) // 该厂商能否按接口价格字段自动识别计费类型，用于驱动提示文案
+const fetchedFallback = ref(false) // 厂商未实现 /models（如讯飞星火）时回退到内置默认模型
 
 const form = reactive({
   api_key: '',
@@ -55,12 +58,60 @@ const enabledCount = computed(
   () => providers.value.filter((item) => item.has_key && item.enabled).length
 )
 
+// 每个厂商模型摘要（数量、免费/积分/付费分布、预览与明细），随配置列表刷新自动重算
+const providerModelSummaries = computed(() => {
+  const summaries = new Map()
+  for (const item of providers.value) {
+    summaries.set(
+      item.id,
+      summarizeModelSpecs(
+        item.models,
+        item.billing_type || item.default_billing_type,
+        item.default_models
+      )
+    )
+  }
+  return summaries
+})
+
+function summaryOf(item) {
+  return (
+    providerModelSummaries.value.get(item.id) ||
+    summarizeModelSpecs(
+      item.models,
+      item.billing_type || item.default_billing_type,
+      item.default_models
+    )
+  )
+}
+
+// 模型明细行内展开状态：支持同时展开多个厂商
+const expandedProviders = ref(new Set())
+
+function isModelsExpanded(providerId) {
+  return expandedProviders.value.has(providerId)
+}
+
+function toggleModelsExpanded(providerId) {
+  const next = new Set(expandedProviders.value)
+  if (next.has(providerId)) {
+    next.delete(providerId)
+  } else {
+    next.add(providerId)
+  }
+  expandedProviders.value = next
+}
+
 async function load() {
   loading.value = true
   error.value = ''
   try {
     const data = await api.listProviderConfigs()
     providers.value = data.providers || []
+    const visibleIds = new Set(providers.value.map((item) => item.id))
+    expandedProviders.value = new Set(
+      [...expandedProviders.value].filter((providerId) => visibleIds.has(providerId))
+    )
   } catch (err) {
     error.value = err.message || '加载失败'
   } finally {
@@ -78,9 +129,11 @@ function showNotice(message) {
 function openEdit(item) {
   editing.value = item
   editError.value = ''
+  fetchError.value = ''
   fetchNotice.value = ''
   fetchedModels.value = []
   fetchedProvider.value = ''
+  fetchedFallback.value = false
   form.api_key = ''
   form.models = item.models || ''
   form.billing_type = item.billing_type || item.default_billing_type || 'free'
@@ -97,43 +150,10 @@ function closeEdit() {
   editError.value = ''
 }
 
-// 计费类型标签 → 内部值的反查表，用于还原已配置模型在 models 字符串里的计费类型
-// 后端同时接受「免费」与「免费模型」两种写法，这里一并覆盖，避免手写短标签被误判成未配置
-const billingTypeByLabel = {
-  免费模型: 'free',
-  免费: 'free',
-  积分模型: 'credit',
-  积分: 'credit',
-  付费模型: 'paid',
-  付费: 'paid',
-}
-
-// 解析已填写的 models 字符串：模型名 → { until, billing_type }
-// 格式为「模型名@截止时间#计费类型」，其中 @ 与 # 两段都可省略
-function parseConfiguredModels() {
-  const result = {}
-  form.models
-    .split(',')
-    .map((part) => part.trim())
-    .filter(Boolean)
-    .forEach((part) => {
-      const [nameAndUntil, tierLabel] = part.split('#')
-      const [name, until] = nameAndUntil.split('@')
-      const rawName = (name || '').trim()
-      // 兼容旧配置遗留的 image: 前缀：只用于按模型名匹配计费/截止时间，不再回填该前缀
-      const modelName = rawName.startsWith('image:') ? rawName.slice(6).trim() : rawName
-      if (!modelName) return
-      result[modelName] = {
-        until: (until || '').trim(),
-        billing_type: billingTypeByLabel[(tierLabel || '').trim()] || '',
-      }
-    })
-  return result
-}
-
 // 调用后端 /models 接口拉取模型；计费类型分三种来源处理，避免把付费模型误标成免费
 async function fetchModels() {
   if (!editing.value || fetchingModels.value) return
+  fetchError.value = ''
   fetchNotice.value = ''
   editError.value = ''
   fetchingModels.value = true
@@ -142,15 +162,20 @@ async function fetchModels() {
       base_url: form.base_url.trim(),
       api_key: form.api_key.trim(),
     })
-    const configured = parseConfiguredModels()
+    const configured = parseConfiguredModels(form.models)
     const alreadySelected = new Set(Object.keys(configured))
     const defaultTier = form.billing_type || 'free'
     fetchedAutoBilling.value = data.auto_billing === true
+    fetchedFallback.value = data.fallback === true
     fetchedModels.value = (data.models || []).map((item) => {
       const auto = item.auto === true
+      const fallback = item.fallback === true
       const history = configured[item.id]
       let tier
-      if (auto) {
+      if (fallback) {
+        // 厂商未实现 /models，回退到内置默认模型：按厂商默认计费类型预设，仍需用户确认
+        tier = item.billing_type || defaultTier
+      } else if (auto) {
         // 自动识别厂商（价格字段可靠）：沿用识别结果，字段缺失时回退厂商默认
         tier = item.billing_type || defaultTier
       } else if (history) {
@@ -163,13 +188,17 @@ async function fetchModels() {
       return {
         ...item,
         billing_type: tier,
-        selected: alreadySelected.has(item.id),
+        selected: alreadySelected.has(item.id) || fallback,
       }
     })
     fetchedProvider.value = data.provider
     const pendingCount = fetchedModels.value.filter((m) => m.billing_type === 'none').length
     if (!fetchedModels.value.length) {
       fetchNotice.value = '该厂商接口返回了空模型列表，请检查接口地址与密钥。'
+    } else if (fetchedFallback.value) {
+      const names = fetchedModels.value.map((m) => m.id).join('、')
+      const reason = data.fallback_reason ? `（${data.fallback_reason}）` : ''
+      fetchNotice.value = `该厂商未提供 /models 模型列表接口${reason}，已回退为内置默认模型：${names}。计费类型按厂商默认预设，请确认后点「填入模型列表」。`
     } else if (fetchedAutoBilling.value) {
       fetchNotice.value = `已拉取 ${fetchedModels.value.length} 个模型，并按价格自动标记免费 / 付费，可直接修改；选「不使用」则跳过该模型。`
     } else {
@@ -177,7 +206,8 @@ async function fetchModels() {
       fetchNotice.value = `已拉取 ${fetchedModels.value.length} 个模型；该厂商无法自动识别计费类型，其中 ${pendingCount} 个未配置模型已标为「不使用」，请为要使用的模型手动选择计费类型后再点「填入模型列表」。已配置过的模型沿用原计费类型，请一并确认是否正确。`
     }
   } catch (err) {
-    editError.value = err.message || '拉取模型失败'
+    // 拉取错误紧挨着按钮展示，避免藏到表单底部用户看不到原因
+    fetchError.value = err.message || '拉取模型失败'
   } finally {
     fetchingModels.value = false
   }
@@ -187,7 +217,7 @@ async function fetchModels() {
 // billing_type 为 none 的模型视为「不使用」，即使勾选也不会写入
 function applyFetchedModels() {
   const chosen = fetchedModels.value.filter((item) => item.selected && item.billing_type !== 'none')
-  const existing = parseConfiguredModels()
+  const existing = parseConfiguredModels(form.models)
   const parts = chosen.map((item) => {
     // 复用同一套解析规则回填截止时间，避免拉取与填入两处解析出现偏差
     const until = existing[item.id] ? existing[item.id].until : ''
@@ -342,7 +372,19 @@ onMounted(load)
     <div v-if="loading && !providers.length" class="empty-state">加载中…</div>
 
     <div v-else class="table-wrap">
-      <table class="data-table">
+      <table class="data-table provider-config-table">
+        <colgroup>
+          <col style="width: 140px" />
+          <col style="width: 84px" />
+          <col style="width: 96px" />
+          <col style="width: 240px" />
+          <col style="width: 84px" />
+          <col style="width: 110px" />
+          <col style="width: 190px" />
+          <col style="width: 60px" />
+          <col style="width: 152px" />
+          <col style="width: 130px" />
+        </colgroup>
         <thead>
           <tr>
             <th>厂商</th>
@@ -358,75 +400,173 @@ onMounted(load)
           </tr>
         </thead>
         <tbody>
-          <tr v-for="item in providers" :key="item.id">
-            <td>
-              <div class="strong-cell">{{ item.name }}</div>
-              <code class="muted-code">{{ item.id }}</code>
-              <span v-if="item.note" class="config-flag" :title="item.note">特殊配置</span>
-            </td>
-            <td>
-              <span :class="['badge', statusOf(item).cls]">{{ statusOf(item).label }}</span>
-            </td>
-            <td>
-              <code v-if="item.has_key">{{ item.api_key_masked }}</code>
-              <span v-else class="muted">未填写</span>
-            </td>
-            <td class="config-cell">
-              <template v-if="item.models">
-                <code>{{ item.models }}</code>
-              </template>
-              <template v-else>
-                <span class="muted">默认：</span>
-                <code>{{ item.default_models.join(', ') }}</code>
-              </template>
-            </td>
-            <td class="nowrap-cell">
-              <span :class="['badge', billingClass(item)]">{{ billingLabel(item) }}</span>
-            </td>
-            <td class="nowrap-cell">
-              <template v-if="item.free_until">{{ item.free_until }}</template>
-              <span v-else class="muted">不限</span>
-            </td>
-            <td class="config-cell">
-              <template v-if="item.base_url">
-                <code>{{ item.base_url }}</code>
-              </template>
-              <template v-else>
-                <span class="muted">默认</span>
-                <div class="muted default-url">{{ item.default_base_url }}</div>
-              </template>
-            </td>
-            <td>{{ item.priority }}</td>
-            <td class="nowrap-cell">
-              <template v-if="item.updated_at">
-                <div>{{ formatDateTime(item.updated_at) }}</div>
-                <div class="muted">{{ item.updated_by_username || '—' }}</div>
-              </template>
-              <span v-else class="muted">—</span>
-            </td>
-            <td class="nowrap-cell">
-              <button class="link-primary" type="button" @click="openEdit(item)">
-                {{ item.has_key || item.updated_at ? '编辑' : '配置' }}
-              </button>
-              <button
-                v-if="item.has_key || item.updated_at"
-                :class="item.enabled ? 'link-warning' : 'link-primary'"
-                type="button"
-                :disabled="togglingId === item.id"
-                @click="toggleEnabled(item)"
-              >
-                {{ togglingId === item.id ? '…' : item.enabled ? '停用' : '启用' }}
-              </button>
-              <button
-                v-if="item.has_key || item.updated_at"
-                class="link-danger"
-                type="button"
-                @click="remove(item)"
-              >
-                清除
-              </button>
-            </td>
-          </tr>
+          <template v-for="item in providers" :key="item.id">
+            <tr :class="['provider-row', { 'provider-row-expanded': isModelsExpanded(item.id) }]">
+              <td>
+                <div class="strong-cell">{{ item.name }}</div>
+                <code class="muted-code">{{ item.id }}</code>
+                <span v-if="item.note" class="config-flag" :title="item.note">特殊配置</span>
+              </td>
+              <td>
+                <span :class="['badge', statusOf(item).cls]">{{ statusOf(item).label }}</span>
+              </td>
+              <td>
+                <code v-if="item.has_key">{{ item.api_key_masked }}</code>
+                <span v-else class="muted">未填写</span>
+              </td>
+              <td class="model-summary-cell">
+                <button
+                  class="model-summary-toggle"
+                  type="button"
+                  :aria-expanded="isModelsExpanded(item.id) ? 'true' : 'false'"
+                  :aria-controls="`model-detail-${item.id}`"
+                  :title="isModelsExpanded(item.id) ? '收起模型明细' : '展开模型明细'"
+                  @click="toggleModelsExpanded(item.id)"
+                >
+                  <span class="model-summary-head">
+                    <span class="model-summary-title">
+                      {{ summaryOf(item).usingDefaults ? '默认模型' : '模型' }}
+                      <strong>{{ summaryOf(item).total }}</strong> 个
+                    </span>
+                    <span class="model-summary-badges">
+                      <span v-if="summaryOf(item).counts.free" class="badge badge-green">
+                        免费 {{ summaryOf(item).counts.free }}
+                      </span>
+                      <span v-if="summaryOf(item).counts.credit" class="badge badge-blue">
+                        积分 {{ summaryOf(item).counts.credit }}
+                      </span>
+                      <span v-if="summaryOf(item).counts.paid" class="badge badge-orange">
+                        付费 {{ summaryOf(item).counts.paid }}
+                      </span>
+                    </span>
+                    <span
+                      class="model-summary-caret"
+                      :class="{ expanded: isModelsExpanded(item.id) }"
+                    >
+                      ▸
+                    </span>
+                  </span>
+                  <span v-if="summaryOf(item).total" class="model-summary-preview">
+                    <code
+                      v-for="entry in summaryOf(item).entries.slice(0, 2)"
+                      :key="entry.model"
+                      class="model-preview-chip"
+                      :title="entry.model"
+                    >
+                      {{ entry.model }}
+                    </code>
+                    <span v-if="summaryOf(item).total > 2" class="model-preview-more">
+                      +{{ summaryOf(item).total - 2 }}
+                    </span>
+                  </span>
+                  <span v-else class="muted">暂无模型</span>
+                </button>
+              </td>
+              <td class="nowrap-cell">
+                <span :class="['badge', billingClass(item)]">{{ billingLabel(item) }}</span>
+              </td>
+              <td class="nowrap-cell">
+                <template v-if="item.free_until">{{ item.free_until }}</template>
+                <span v-else class="muted">不限</span>
+              </td>
+              <td class="config-cell">
+                <template v-if="item.base_url">
+                  <code>{{ item.base_url }}</code>
+                </template>
+                <template v-else>
+                  <span class="muted">默认</span>
+                  <div class="muted default-url">{{ item.default_base_url }}</div>
+                </template>
+              </td>
+              <td>{{ item.priority }}</td>
+              <td class="nowrap-cell">
+                <template v-if="item.updated_at">
+                  <div>{{ formatDateTime(item.updated_at) }}</div>
+                  <div class="muted">{{ item.updated_by_username || '—' }}</div>
+                </template>
+                <span v-else class="muted">—</span>
+              </td>
+              <td class="nowrap-cell">
+                <button class="link-primary" type="button" @click="openEdit(item)">
+                  {{ item.has_key || item.updated_at ? '编辑' : '配置' }}
+                </button>
+                <button
+                  v-if="item.has_key || item.updated_at"
+                  :class="item.enabled ? 'link-warning' : 'link-primary'"
+                  type="button"
+                  :disabled="togglingId === item.id"
+                  @click="toggleEnabled(item)"
+                >
+                  {{ togglingId === item.id ? '…' : item.enabled ? '停用' : '启用' }}
+                </button>
+                <button
+                  v-if="item.has_key || item.updated_at"
+                  class="link-danger"
+                  type="button"
+                  @click="remove(item)"
+                >
+                  清除
+                </button>
+              </td>
+            </tr>
+            <tr
+              v-if="isModelsExpanded(item.id)"
+              :id="`model-detail-${item.id}`"
+              class="model-detail-row"
+            >
+              <td colspan="10">
+                <div class="model-detail-panel">
+                  <div class="model-detail-head">
+                    <div class="model-detail-title">
+                      <strong>
+                        {{ summaryOf(item).usingDefaults ? '内置默认模型' : '模型明细' }}（共
+                        {{ summaryOf(item).total }} 个）
+                      </strong>
+                      <span class="muted">
+                        {{ item.name }} · 厂商默认计费：{{ billingLabel(item) }}
+                        <template v-if="summaryOf(item).usingDefaults">
+                          · 未填写模型列表，当前使用厂商默认值
+                        </template>
+                      </span>
+                    </div>
+                    <button
+                      class="ghost-btn model-detail-edit"
+                      type="button"
+                      @click="openEdit(item)"
+                    >
+                      编辑模型
+                    </button>
+                  </div>
+                  <div v-if="summaryOf(item).entries.length" class="model-detail-list">
+                    <div
+                      v-for="entry in summaryOf(item).entries"
+                      :key="entry.model"
+                      class="model-detail-item"
+                    >
+                      <div class="model-detail-main">
+                        <code class="model-detail-id" :title="entry.model">{{ entry.model }}</code>
+                        <span v-if="entry.legacyImagePrefix" class="model-detail-tag">
+                          旧配置 image: 前缀
+                        </span>
+                      </div>
+                      <span :class="['badge', billingBadgeClass[entry.billingType]]">
+                        {{ billingLabels[entry.billingType] }}
+                      </span>
+                      <div class="model-detail-sub">
+                        <span>
+                          {{ entry.tierOverridden ? `单模型覆盖 #${entry.tierRaw}` : '厂商默认计费' }}
+                        </span>
+                        <span v-if="entry.until">免费截止：{{ entry.until }}</span>
+                        <span v-else-if="item.free_until">沿用厂商截止：{{ item.free_until }}</span>
+                        <span v-else class="muted">免费截止：不限</span>
+                      </div>
+                    </div>
+                  </div>
+                  <p v-else class="muted model-detail-empty">暂无模型</p>
+                </div>
+              </td>
+            </tr>
+          </template>
         </tbody>
       </table>
     </div>
@@ -497,11 +637,12 @@ onMounted(load)
                 填写接口地址与密钥后拉取 <code>/models</code> 列表；留空密钥则复用已保存的密钥。
               </small>
             </div>
+            <p v-if="fetchError" class="form-error block">{{ fetchError }}</p>
             <p v-if="fetchNotice" class="form-notice">{{ fetchNotice }}</p>
 
             <div v-if="fetchedModels.length" class="fetched-models">
               <div class="fetched-models-head">
-                <strong>拉取到的模型（{{ fetchedAutoBilling ? '计费类型已自动识别' : '计费类型需手动确认' }}，可修改并点「填入模型列表」）</strong>
+                <strong>拉取到的模型（{{ fetchedFallback ? '厂商未提供 /models，已回退内置默认' : fetchedAutoBilling ? '计费类型已自动识别' : '计费类型需手动确认' }}，可修改并点「填入模型列表」）</strong>
                 <span class="muted">{{ fetchedModels.filter((m) => m.selected && m.billing_type !== 'none').length }} / {{ fetchedModels.length }} 将使用</span>
               </div>
               <div class="fetched-models-list">
@@ -510,7 +651,8 @@ onMounted(load)
                     <input v-model="item.selected" type="checkbox" />
                   </label>
                   <code class="fetched-model-id" :title="item.id">{{ item.id }}</code>
-                  <span v-if="item.auto" class="fetched-auto-tag" title="根据接口返回的信息自动识别，可手动修改">自动</span>
+                  <span v-if="item.fallback" class="fetched-auto-tag" title="厂商未提供 /models 接口，使用内置默认模型">默认</span>
+                  <span v-else-if="item.auto" class="fetched-auto-tag" title="根据接口返回的信息自动识别，可手动修改">自动</span>
                   <select
                     v-model="item.billing_type"
                     class="fetched-tier-select"

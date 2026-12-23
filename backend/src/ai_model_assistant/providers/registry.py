@@ -69,6 +69,45 @@ def billing_type_label(value: str | None) -> str:
 class ModelFetchError(Exception):
     """拉取厂商模型列表失败（地址非法、鉴权失败、网络异常、返回格式异常等）。"""
 
+    def __init__(self, message: str, *, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+def _upstream_error_detail(exc: urllib.error.HTTPError) -> str:
+    """提取上游错误响应里的可读信息（JSON 的 message/error 字段优先），避免只显示状态码。"""
+    try:
+        raw = exc.read(4096)
+    except Exception:  # noqa: BLE001 - 读取错误体失败不影响主错误
+        raw = b""
+    text = raw.decode("utf-8", errors="replace").strip()
+    if not text:
+        return ""
+    detail = ""
+    try:
+        data = json.loads(text)
+    except (json.JSONDecodeError, TypeError):
+        data = None
+    if isinstance(data, dict):
+        for key in ("message", "msg", "detail"):
+            value = data.get(key)
+            if isinstance(value, str) and value.strip():
+                detail = value.strip()
+                break
+        if not detail:
+            error = data.get("error")
+            if isinstance(error, dict):
+                for key in ("message", "msg", "detail"):
+                    value = error.get(key)
+                    if isinstance(value, str) and value.strip():
+                        detail = value.strip()
+                        break
+            elif isinstance(error, str) and error.strip():
+                detail = error.strip()
+    if not detail:
+        detail = " ".join(text.split())
+    return detail[:200]
+
 
 def _default_fetch_models_text(base_url: str, api_key: str, timeout: float) -> str:
     """默认实现：向 {base_url}/models 发起 GET，带 Bearer 鉴权，返回响应文本。"""
@@ -79,7 +118,11 @@ def _default_fetch_models_text(base_url: str, api_key: str, timeout: float) -> s
         with urllib.request.urlopen(request, timeout=timeout) as response:
             return response.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as exc:
-        raise ModelFetchError(f"厂商接口返回 HTTP {exc.code}") from exc
+        detail = _upstream_error_detail(exc)
+        message = f"厂商接口返回 HTTP {exc.code}"
+        if detail:
+            message += f"：{detail}"
+        raise ModelFetchError(message, status=exc.code) from exc
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         raise ModelFetchError(f"无法连接厂商接口：{exc}") from exc
 
@@ -206,6 +249,29 @@ def _is_non_negative_number(value: object) -> bool:
         return False
 
 
+_FALLBACK_HTTP_STATUSES = frozenset({404, 405, 501})
+
+
+def _fallback_model_items(provider: str, status: int) -> list[dict]:
+    """厂商未实现 `/models` 时回退到内置默认模型（不计入自动识别，明确标记来源）。"""
+    definition = PROVIDER_DEFS_BY_ID.get((provider or "").strip().lower())
+    if definition is None or not definition.default_models:
+        return []
+    billing_type = definition.default_billing_type
+    reason = f"HTTP {status}"
+    return [
+        {
+            "id": model_id,
+            "billing_type": billing_type,
+            "billing_label": billing_type_label(billing_type),
+            "auto": False,
+            "fallback": True,
+            "fallback_reason": reason,
+        }
+        for model_id in definition.default_models
+    ]
+
+
 def fetch_models(
     base_url: str,
     api_key: str,
@@ -219,17 +285,24 @@ def fetch_models(
     返回每项含 `id`、`billing_type`（free/credit/paid 或 None=待确认）、`billing_label`、
     `auto`（是否自动识别）。只要响应带价格字段对或显式计费字段，任何厂商都会按真实数据
     自动标记（含积分档）；完全无可识别字段时，非白名单厂商留空由用户手动确认，避免误标免费。
+    若厂商未实现 `/models`（404/405/501），回退到该厂商的内置默认模型并标记 `fallback=True`。
     """
     url = str(base_url or "").strip().rstrip("/")
     if not url.startswith(("http://", "https://")):
         raise ModelFetchError("接口地址必须是以 http:// 或 https:// 开头的合法地址")
     if not str(api_key or "").strip():
         raise ModelFetchError("请先填写该厂商的 API Key 再拉取模型")
+    if "{" in url or "}" in url:
+        raise ModelFetchError("接口地址仍包含 {account_id} 之类的占位符，请替换为实际地址后再拉取")
 
     get_text = fetcher or _default_fetch_models_text
     try:
         body = get_text(f"{url}/models", api_key.strip(), timeout)
-    except ModelFetchError:
+    except ModelFetchError as exc:
+        if exc.status in _FALLBACK_HTTP_STATUSES:
+            fallback = _fallback_model_items(provider, exc.status)
+            if fallback:
+                return fallback
         raise
     except Exception as exc:  # 防御性：任何底层异常都包装为领域错误，不泄漏给上层
         raise ModelFetchError(str(exc) or exc.__class__.__name__) from exc
@@ -398,7 +471,7 @@ PROVIDER_DEFS: tuple[ProviderDef, ...] = (
         default_base_url="https://spark-api-open.xf-yun.com/v1",
         default_models=("lite",),
         default_priority=100,
-        note="需先在讯飞控制台开通对应版本，API Key 填该版本的 APIPassword；免费模型名通常为 lite。",
+        note="需先在讯飞控制台开通对应版本，API Key 填该版本的 APIPassword；讯飞未提供 /models 列表接口，点「从接口拉取模型」会回退到内置默认模型 lite，免费模型名通常为 lite。",
         website="https://console.xfyun.cn/",
     ),
     ProviderDef(

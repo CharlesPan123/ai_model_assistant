@@ -1181,6 +1181,10 @@ def make_handler(app: AppContext) -> type[BaseHTTPRequestHandler]:
             except ModelFetchError as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                 return
+            fallback_reason = next(
+                (str(item.get("fallback_reason") or "") for item in models if item.get("fallback")),
+                "",
+            )
             self._send_json(
                 HTTPStatus.OK,
                 {
@@ -1189,6 +1193,9 @@ def make_handler(app: AppContext) -> type[BaseHTTPRequestHandler]:
                     "models": models,
                     # 以本次拉取的实际识别结果为准，而非厂商白名单：通用识别对非白名单厂商同样生效
                     "auto_billing": any(item.get("auto") for item in models),
+                    # 厂商未实现 /models（如讯飞星火）时回退到内置默认模型，前端需明确提示
+                    "fallback": any(item.get("fallback") for item in models),
+                    "fallback_reason": fallback_reason,
                 },
             )
 

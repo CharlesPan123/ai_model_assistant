@@ -1,5 +1,7 @@
 import json
+import threading
 from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
@@ -396,3 +398,79 @@ def test_fetch_models_rejects_non_list_data() -> None:
 
 def test_fetch_models_accepts_empty_data() -> None:
     assert fetch_models("https://api.example.com/v1", "k", fetcher=_fake_fetcher('{"data": []}')) == []
+
+
+def test_fetch_models_falls_back_to_default_models_when_models_unsupported() -> None:
+    """厂商未实现 /models（讯飞星火即如此）时回退内置默认模型，并明确标记来源与默认计费。"""
+
+    def unsupported(url: str, api_key: str, timeout: float) -> str:
+        raise ModelFetchError("厂商接口返回 HTTP 404", status=404)
+
+    items = fetch_models(
+        "https://spark-api-open.xf-yun.com/v1", "k", "spark", fetcher=unsupported
+    )
+    assert [item["id"] for item in items] == ["lite"]
+    assert items[0]["fallback"] is True
+    assert items[0]["fallback_reason"] == "HTTP 404"
+    assert items[0]["billing_type"] == "free"
+    assert items[0]["auto"] is False
+
+
+def test_fetch_models_no_fallback_for_auth_error_or_unknown_provider() -> None:
+    """鉴权失败（401）与未知厂商不能回退默认模型，避免掩盖密钥错误。"""
+
+    def auth_error(url: str, api_key: str, timeout: float) -> str:
+        raise ModelFetchError("厂商接口返回 HTTP 401：invalid key", status=401)
+
+    with pytest.raises(ModelFetchError, match="HTTP 401"):
+        fetch_models("https://spark-api-open.xf-yun.com/v1", "k", "spark", fetcher=auth_error)
+
+    def unsupported(url: str, api_key: str, timeout: float) -> str:
+        raise ModelFetchError("厂商接口返回 HTTP 404", status=404)
+
+    with pytest.raises(ModelFetchError, match="HTTP 404"):
+        fetch_models("https://example.com/v1", "k", "custom_gateway", fetcher=unsupported)
+
+
+def test_fetch_models_rejects_placeholder_base_url() -> None:
+    with pytest.raises(ModelFetchError, match="占位符"):
+        fetch_models(
+            "https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1",
+            "k",
+            "cloudflare",
+        )
+
+
+def test_fetch_models_upstream_error_includes_status_and_message() -> None:
+    """默认抓取器保留 HTTP 状态码并附带上游错误信息，便于前端直接展示原因。"""
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            body = json.dumps({"error": {"message": "apikey not found"}}).encode("utf-8")
+            self.send_response(401)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with pytest.raises(ModelFetchError) as caught:
+            fetch_models(
+                f"http://127.0.0.1:{httpd.server_address[1]}/v1",
+                "k",
+                "spark",
+                timeout=5,
+            )
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(timeout=5)
+    assert caught.value.status == 401
+    assert "HTTP 401" in str(caught.value)
+    assert "apikey not found" in str(caught.value)

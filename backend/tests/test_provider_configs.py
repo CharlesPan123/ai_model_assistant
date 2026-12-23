@@ -426,6 +426,38 @@ def test_fetch_models_allowed_for_disabled_provider(config_server) -> None:
     assert status == 200
     assert payload["provider"] == "zhipu"
     assert payload["models"] == [{"id": "glm-4.5"}]
+    assert payload["fallback"] is False
     assert len(called) == 1
     assert called[0][1] == "k-1234"  # 复用停用厂商已保存的密钥
     assert called[0][2] == "zhipu"
+
+
+def test_fetch_models_endpoint_returns_fallback_metadata(config_server) -> None:
+    """厂商未实现 /models 时接口返回 200 + fallback 标记，前端据此提示并预选默认模型。"""
+    base_url, app = config_server
+    client = HttpClient(base_url)
+    client.request("POST", "/api/auth/register", {"username": "alice", "password": "secret123"})
+    status, _ = client.request(
+        "PUT", "/api/provider-configs/spark", {"api_key": "spark-key-1234", "models": "lite"}
+    )
+    assert status == 200
+
+    def fake_fetcher(url: str, api_key: str, provider: str):
+        return [
+            {
+                "id": "lite",
+                "billing_type": "free",
+                "billing_label": "免费模型",
+                "auto": False,
+                "fallback": True,
+                "fallback_reason": "HTTP 404",
+            }
+        ]
+
+    app.models_fetcher = fake_fetcher
+    status, payload = client.request("POST", "/api/provider-configs/spark/fetch-models", {})
+    assert status == 200
+    assert payload["fallback"] is True
+    assert payload["fallback_reason"] == "HTTP 404"
+    assert payload["auto_billing"] is False
+    assert payload["models"][0]["id"] == "lite"
